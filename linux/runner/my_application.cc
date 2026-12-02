@@ -113,16 +113,15 @@ static gboolean set_window_mode(MyApplication* self, const gchar* mode) {
   return TRUE;
 }
 
-// Whether to render with Impeller. Flutter 3.50 draws Impeller frames into a
-// multisample buffer that has no texture, and composites drivers it does not
-// trust to blit (NVIDIA among them) from that missing texture: the window
-// stays blank. Without Impeller the frame has a texture. MORNYE_IMPELLER=1
-// or =0 overrides the choice.
+// Whether to render with Impeller. Keep Impeller enabled by default because
+// on hybrid/NVIDIA Linux setups the Skia OpenGL fallback corrupts frames
+// with the GL_R8 font glyph atlas during blur/lyric snapshots. Set
+// MORNYE_IMPELLER=0 to force Skia or MORNYE_IMPELLER=1 to force Impeller.
 static gboolean use_impeller() {
   const gchar* forced = g_getenv("MORNYE_IMPELLER");
   if (g_strcmp0(forced, "1") == 0) return TRUE;
   if (g_strcmp0(forced, "0") == 0) return FALSE;
-  return !g_file_test("/proc/driver/nvidia/version", G_FILE_TEST_EXISTS);
+  return TRUE;
 }
 
 static void set_minimum_size(GtkWindow* window, gint width, gint height) {
