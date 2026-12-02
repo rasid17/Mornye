@@ -18,6 +18,9 @@ import 'package:mornye/providers/extension_auto_update_provider.dart';
 import 'package:mornye/providers/extension_provider.dart';
 import 'package:mornye/providers/music_player_provider.dart';
 import 'package:mornye/providers/network_upload_provider.dart';
+import 'package:mornye/providers/media_kinds_wiring.dart' show podcastFeedLink;
+import 'package:mornye/providers/podcast_provider.dart';
+import 'package:mornye/screens/podcasts/podcast_show_screen.dart';
 import 'package:mornye/providers/settings_provider.dart';
 import 'package:mornye/providers/playback_notification_provider.dart';
 import 'package:mornye/providers/repo_provider.dart';
@@ -45,6 +48,7 @@ import 'package:mornye/services/update_checker.dart';
 import 'package:mornye/widgets/app_announcement_dialog.dart';
 import 'package:mornye/widgets/app_snack_bar.dart';
 import 'package:mornye/widgets/download_queue_feedback.dart';
+import 'package:mornye/widgets/open_audio_button.dart';
 import 'package:mornye/widgets/update_dialog.dart';
 import 'package:mornye/widgets/animation_utils.dart';
 import 'package:mornye/widgets/nav_destination_icons.dart';
@@ -53,11 +57,14 @@ import 'package:mornye/widgets/mini_player.dart';
 import 'package:mornye/widgets/player_underlay.dart';
 import 'package:mornye/widgets/tv_shell.dart';
 import 'package:mornye/widgets/lazy_tab_view.dart';
+import 'package:mornye/models/settings.dart';
+import 'package:mornye/screens/radio_tab.dart';
 import 'package:mornye/widgets/link/link_actions.dart';
 import 'package:mornye/widgets/expressive_navigation_bar.dart';
 import 'package:mornye/widgets/mornye_bottom_bar.dart';
 import 'package:mornye/widgets/app_icon.dart';
 import 'package:mornye/widgets/app_loading_indicator.dart';
+import 'package:mornye/widgets/app_sliver_header.dart';
 import 'package:mornye/widgets/mornye_chrome.dart';
 import 'package:mornye/theme/app_motion.dart';
 import 'package:mornye/theme/material_expressive.dart';
@@ -66,7 +73,6 @@ import 'package:mornye/theme/page_transitions.dart';
 import 'package:mornye/theme/player_artwork_theme.dart';
 import 'package:mornye/widgets/selection_bottom_bar.dart';
 import 'package:mornye/widgets/search_moved_hint.dart';
-import 'package:mornye/widgets/desktop/desktop_commands.dart';
 import 'package:mornye/widgets/desktop/desktop_inspector.dart';
 import 'package:mornye/widgets/desktop/desktop_link_transfer_actions.dart';
 import 'package:mornye/widgets/desktop/desktop_navigation.dart';
@@ -90,34 +96,6 @@ int _watchQueuedCount(WidgetRef ref) =>
 int _watchRepoUpdatesCount(WidgetRef ref) =>
     ref.watch(repoProvider.select((s) => s.updatesAvailableCount));
 
-/// The tab at [index]: Home, Library, the Store when shown, Search, then
-/// Settings where the style has it as a destination.
-@visibleForTesting
-ShellTab shellTabAt(int index, {required bool showStore}) {
-  if (index == 0) return ShellTab.home;
-  if (index == 1) return ShellTab.library;
-  if (showStore && index == 2) return ShellTab.repository;
-  if (index == (showStore ? 3 : 2)) return ShellTab.search;
-  return ShellTab.settings;
-}
-
-/// Where [tab] sits in a style's destination order, or null when that style
-/// has no such destination.
-@visibleForTesting
-int? shellIndexOfTab(
-  ShellTab tab, {
-  required bool mornye,
-  required bool showStore,
-  required bool desktop,
-}) => switch (tab) {
-  ShellTab.home => 0,
-  ShellTab.library => 1,
-  ShellTab.repository => showStore ? 2 : null,
-  ShellTab.search => showStore ? 3 : 2,
-  // Mornye phones open Settings as a page, not a destination.
-  ShellTab.settings => !mornye || desktop ? (showStore ? 4 : 3) : null,
-};
-
 class MainShell extends ConsumerStatefulWidget {
   const MainShell({super.key});
 
@@ -127,12 +105,14 @@ class MainShell extends ConsumerStatefulWidget {
 
 class _MainShellState extends ConsumerState<MainShell>
     with TickerProviderStateMixin, WidgetsBindingObserver {
-  int _currentIndex = 0;
+  late int _currentIndex;
   final _mornyeChrome = MornyeChromeController();
   // Preserves the tab view element (and its kept-alive tabs) when the body
   // structure swaps between rail and bottom-bar layouts on rotation.
   final GlobalKey _pageViewKey = GlobalKey();
-  late final PageController _pageController;
+  // Lets a message measure how far a selection bar rises above this bar.
+  final GlobalKey _bottomBarKey = GlobalKey();
+  late PageController _pageController;
   late final AnimationController _tabJumpTransitionController;
   // Material fade through between destinations: [_fadeThroughToCurrentTab]
   // fades the page shown out on [_tabExitController], then
@@ -195,25 +175,50 @@ class _MainShellState extends ConsumerState<MainShell>
   /// The style the current tab index was chosen under.
   bool? _indexStyleMornye;
 
-  /// Mornye phones have no Settings destination, so switching styles keeps
-  /// the same tab rather than an index the new style lacks.
+  /// A style change keeps the tab. Material builds its pager anew, and a
+  /// pager opens on the page its controller started with: give it one that
+  /// starts on the current tab.
   void _keepTabAcrossStyles() {
     final mornye = context.isMornye;
     final previous = _indexStyleMornye;
     _indexStyleMornye = mornye;
     if (previous == null || previous == mornye) return;
-    final showStore = ref.read(
-      settingsProvider.select((s) => s.showExtensionStore),
-    );
-    final tab = shellTabAt(_currentIndex, showStore: showStore);
-    final index =
-        shellIndexOfTab(
-          tab,
-          mornye: mornye,
-          showStore: showStore,
-          desktop: isDesktopPlatform || isAndroidTv,
-        ) ??
-        0;
+    _followTabOrder(_tabs);
+    if (mornye) return;
+    final stale = _pageController;
+    _pageController = PageController(initialPage: _currentIndex);
+    WidgetsBinding.instance.addPostFrameCallback((_) => stale.dispose());
+  }
+
+  /// The destination order the shell last built.
+  List<ShellTab>? _shownOrder;
+
+  /// The tab an order change found no destination for, until another tab is
+  /// opened: trying the other style and coming back returns to it.
+  ShellTab? _tabLeftBehind;
+
+  /// A destination shown or hidden (the Store, Radio, Settings on a Material
+  /// phone) keeps the tab open, or Home while its tab is gone.
+  void _followTabOrder(List<ShellTab> order) {
+    final previous = _shownOrder;
+    _shownOrder = order;
+    if (previous == null || listEquals(previous, order)) return;
+    final tab = _currentIndex < previous.length
+        ? previous[_currentIndex]
+        : ShellTab.home;
+    var index = order.indexOf(tab);
+    final leftBehind = _tabLeftBehind;
+    _tabLeftBehind = null;
+    if (index < 0) {
+      _tabLeftBehind = tab;
+      index = 0;
+    } else if (leftBehind != null && index == 0) {
+      index = order.indexOf(leftBehind);
+      if (index < 0) {
+        _tabLeftBehind = leftBehind;
+        index = 0;
+      }
+    }
     if (index == _currentIndex) return;
     _currentIndex = index;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -221,6 +226,33 @@ class _MainShellState extends ConsumerState<MainShell>
         _pageController.jumpToPage(_currentIndex);
       }
     });
+  }
+
+  /// Whether Settings is a destination here; else the profile button opens
+  /// it as a page. Reads the style noted in [didChangeDependencies], since
+  /// tab requests also arrive outside a build.
+  bool get _settingsTab => shellSettingsIsTab(
+    mornye: _indexStyleMornye ?? false,
+    showRadio: ref.read(settingsProvider).showsRadioTab,
+  );
+
+  /// The destinations of the bar, rail or sidebar, in order.
+  List<ShellTab> _tabOrder(AppSettings settings) => shellTabOrder(
+    showRadio: settings.showsRadioTab,
+    showStore: settings.showExtensionStore,
+    settingsTab: _settingsTab,
+  );
+
+  List<ShellTab> get _tabs => _tabOrder(ref.read(settingsProvider));
+
+  ShellTab _tabAt(int index) {
+    final tabs = _tabs;
+    return index < tabs.length ? tabs[index] : ShellTab.settings;
+  }
+
+  int? _indexOf(ShellTab tab) {
+    final index = _tabs.indexOf(tab);
+    return index < 0 ? null : index;
   }
 
   /// What the services below were last configured with. Theme and media
@@ -277,6 +309,15 @@ class _MainShellState extends ConsumerState<MainShell>
     _searchPreviewStopObserver = _PreviewStopNavigatorObserver(
       () => ref.read(previewPlayerProvider.notifier).stop(),
     );
+    final settings = ref.read(settingsProvider);
+    final tabs = _tabOrder(settings);
+    final startupTab = switch (settings.effectiveStartupTab) {
+      StartupTab.home => ShellTab.home,
+      StartupTab.search => ShellTab.search,
+      StartupTab.library => ShellTab.library,
+      StartupTab.radio => ShellTab.radio,
+    };
+    _currentIndex = tabs.indexOf(startupTab);
     _pageController = PageController(initialPage: _currentIndex);
     _tabJumpTransitionController = AnimationController(
       vsync: this,
@@ -290,12 +331,13 @@ class _MainShellState extends ConsumerState<MainShell>
     );
     ShellNavigationService.registerTabSelectionHandler(
       owner: this,
+      initialTab: startupTab,
       handler: _onShellTabRequested,
       libraryLinkHandler: _requestDesktopLibraryLink,
     );
     ShellNavigationService.syncState(
       currentTabIndex: _currentIndex,
-      showRepoTab: false,
+      tabs: tabs,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       // Null when the startup check gave no answer: it is then asked again.
@@ -314,6 +356,16 @@ class _MainShellState extends ConsumerState<MainShell>
       unawaited(
         ref.read(extensionAutoUpdateProvider.notifier).checkAfterStartup(),
       );
+      if (ref.read(settingsProvider).usesBuiltInPlayer) {
+        unawaited(() async {
+          // Feeds wait behind the extensions, and refresh without them too.
+          try {
+            await ref.read(extensionProvider.notifier).ensureInitialized();
+          } catch (_) {}
+          if (!mounted) return;
+          await ref.read(podcastRefresherProvider).checkAfterStartup();
+        }());
+      }
       // Library menus are built synchronously and offer an upload only once
       // the writable connections are known.
       ref.read(networkUploadConnectionsProvider);
@@ -365,11 +417,10 @@ class _MainShellState extends ConsumerState<MainShell>
       if (!mounted || usbAudioStatus.value.reason != 'volume_unavailable') {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(context.l10n.usbVolumeUnavailable),
-          duration: const Duration(seconds: 8),
-        ),
+      showAppSnackBar(
+        context,
+        content: Text(context.l10n.usbVolumeUnavailable),
+        duration: const Duration(seconds: 8),
       );
     });
   }
@@ -379,6 +430,9 @@ class _MainShellState extends ConsumerState<MainShell>
     if (state == AppLifecycleState.resumed && _initialSafRepairComplete) {
       unawaited(_repairSafAccessIfNeeded());
       unawaited(ref.read(extensionAutoUpdateProvider.notifier).checkOnResume());
+      if (ref.read(settingsProvider).usesBuiltInPlayer) {
+        unawaited(ref.read(podcastRefresherProvider).checkOnResume());
+      }
     } else if (state == AppLifecycleState.paused) {
       unawaited(
         ref.read(musicPlayerRuntimeProvider).handler?.persistCurrentSession(),
@@ -412,12 +466,39 @@ class _MainShellState extends ConsumerState<MainShell>
     try {
       await ref.read(openAudioControllerProvider.notifier).open(files);
     } catch (error) {
-      if (mounted) showCannotOpenFileSnackBar(context, error);
+      if (mounted) showOpenAudioError(context, error);
     }
   }
 
   Future<void> _handleSharedUrl(String url) async {
     if (!mounted) return;
+
+    // A podcast feed opens its show before any extension reads the link:
+    // in Radio, or on the open tab while Radio is off.
+    final feedUrl = ref.read(settingsProvider).usesBuiltInPlayer
+        ? podcastFeedLink(url)
+        : null;
+    if (feedUrl != null) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      radioTabPage.value = RadioTabPage.podcasts;
+      _onShellTabRequested(ShellTab.radio);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      final radio = ShellNavigationService.radioTabNavigatorKey.currentState;
+      radio?.popUntil((route) => route.isFirst);
+      final navigator =
+          radio ??
+          ShellNavigationService.activeTabNavigator() ??
+          Navigator.of(context);
+      unawaited(
+        navigator.push(
+          SteadyPageRoute<void>(
+            builder: (_) => PodcastShowScreen(feedUrl: feedUrl),
+          ),
+        ),
+      );
+      return;
+    }
 
     Navigator.of(context).popUntil((route) => route.isFirst);
     _onShellTabRequested(ShellTab.search);
@@ -428,19 +509,18 @@ class _MainShellState extends ConsumerState<MainShell>
     ref.read(settingsProvider.notifier).setHasSearchedBefore();
     if (mounted) {
       final linkClient = ref.read(linkPhoneClientProvider);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(context.l10n.loadingSharedLink),
-          // A paired desktop can take the link instead.
-          action: linkClient == null || !linkTakesSharedUrls(linkClient)
-              ? null
-              : SnackBarAction(
-                  label: context.l10n.linkSendToDesktop(
-                    linkDesktopName(linkClient),
-                  ),
-                  onPressed: () => showLinkSharedUrlSheet(context, ref, url),
+      showAppSnackBar(
+        context,
+        content: Text(context.l10n.loadingSharedLink),
+        // A paired desktop can take the link instead.
+        action: linkClient == null || !linkTakesSharedUrls(linkClient)
+            ? null
+            : SnackBarAction(
+                label: context.l10n.linkSendToDesktop(
+                  linkDesktopName(linkClient),
                 ),
-        ),
+                onPressed: () => showLinkSharedUrlSheet(context, ref, url),
+              ),
       );
     }
     await ref.read(trackProvider.notifier).fetchFromUrl(url);
@@ -457,17 +537,16 @@ class _MainShellState extends ConsumerState<MainShell>
           : isRateLimit
           ? l10n.errorRateLimitedMessage
           : l10n.errorUrlFetchFailed;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(displayMessage),
-          // Retrying an unrecognized URL is deterministic; skip the action.
-          action: errorMsg == 'url_not_recognized'
-              ? null
-              : SnackBarAction(
-                  label: l10n.dialogRetry,
-                  onPressed: () => _handleSharedUrl(url),
-                ),
-        ),
+      showAppSnackBar(
+        context,
+        content: Text(displayMessage),
+        // Retrying an unrecognized URL is deterministic; skip the action.
+        action: errorMsg == 'url_not_recognized'
+            ? null
+            : SnackBarAction(
+                label: l10n.dialogRetry,
+                onPressed: () => _handleSharedUrl(url),
+              ),
       );
     }
   }
@@ -492,11 +571,7 @@ class _MainShellState extends ConsumerState<MainShell>
 
   void _resetHomeToMain() {
     ref.read(previewPlayerProvider.notifier).stop();
-    final showStore = ref.read(
-      settingsProvider.select((s) => s.showExtensionStore),
-    );
-    final homeNavigator = _navigatorForTab(0, showStore);
-    homeNavigator?.popUntil((route) => route.isFirst);
+    _homeTabNavigatorKey.currentState?.popUntil((route) => route.isFirst);
     FocusManager.instance.primaryFocus?.unfocus();
   }
 
@@ -511,14 +586,10 @@ class _MainShellState extends ConsumerState<MainShell>
     ref.read(trackProvider.notifier).clear();
   }
 
-  int _searchIndex(bool showStore) => showStore ? 3 : 2;
-
   /// The Mornye bar's search button opens Search on its feed; pressed there,
   /// or with no feed to open on, it goes to the field.
   void _openSearchFromBar() {
-    final index = _searchIndex(
-      ref.read(settingsProvider.select((s) => s.showExtensionStore)),
-    );
+    final index = _indexOf(ShellTab.search)!;
     if (_currentIndex == index || ref.read(homeFeedExtensionProvider) == null) {
       ShellNavigationService.requestSearch();
     } else {
@@ -526,55 +597,41 @@ class _MainShellState extends ConsumerState<MainShell>
     }
   }
 
-  /// Desktop and TV show Settings after Search in the content pane.
-  /// Phones and tablets open it as a page instead.
-  bool get _mornyeSettingsTab =>
-      context.isMornye && (isDesktopPlatform || isAndroidTv);
-
-  int _settingsIndex(bool showStore) => showStore ? 4 : 3;
-
   void _onShellTabRequested(ShellTab tab) {
     // Picking a destination returns from Now Playing to the content pane.
     if (isDesktopPlatform) desktopNowPlayingOpen.value = false;
-    if (tab == ShellTab.settings && context.isMornye && !_mornyeSettingsTab) {
+    if (tab == ShellTab.settings && !_settingsTab) {
       unawaited(_openProfileSettings());
       return;
     }
-    final showStore = ref.read(
-      settingsProvider.select((s) => s.showExtensionStore),
-    );
-    final index = switch (tab) {
-      ShellTab.home => 0,
-      ShellTab.search => _searchIndex(showStore),
-      ShellTab.library => 1,
-      ShellTab.repository => showStore ? 2 : null,
-      ShellTab.settings => _settingsIndex(showStore),
-    };
+    final index = _indexOf(tab);
     if (index != null) _onNavTap(index, resetHome: tab != ShellTab.search);
   }
 
   bool _settingsPageOpen = false;
 
+  /// Settings on a phone or tablet: Mornye's page sheet, or a Material page.
   Future<void> _openProfileSettings() async {
     if (_settingsPageOpen) return;
     _settingsPageOpen = true;
     FocusManager.instance.primaryFocus?.unfocus();
     ref.read(previewPlayerProvider.notifier).stop();
     try {
-      await Navigator.of(context).push(
-        slidePageRoute<void>(
-          page: const Scaffold(body: SettingsTab(asPage: true)),
-        ),
-      );
+      if (context.isMornye) {
+        await showSettingsSheet(context);
+      } else {
+        await Navigator.of(context, rootNavigator: true).push(
+          SteadyPageRoute<void>(
+            builder: (_) => const Scaffold(body: SettingsTab(asPage: true)),
+          ),
+        );
+      }
     } finally {
       _settingsPageOpen = false;
     }
   }
 
   void _onNavTap(int index, {bool resetHome = true}) {
-    final showStore = ref.read(
-      settingsProvider.select((s) => s.showExtensionStore),
-    );
     _mornyeChrome.expand();
     if (index == 0 && resetHome && (context.isMornye || _currentIndex == 0)) {
       _resetHomeToMain();
@@ -585,7 +642,7 @@ class _MainShellState extends ConsumerState<MainShell>
     // A request to search (a shortcut, a shared link) keeps what is typed.
     if (resetHome &&
         index == _currentIndex &&
-        index == _searchIndex(showStore)) {
+        _tabAt(index) == ShellTab.search) {
       _resetSearchToMain();
       return;
     }
@@ -595,10 +652,11 @@ class _MainShellState extends ConsumerState<MainShell>
       // Stop any preview snippet when leaving the current tab. (_onPageChanged
       // cannot do this because _currentIndex is already updated below.)
       ref.read(previewPlayerProvider.notifier).stop();
+      _tabLeftBehind = null;
       setState(() => _currentIndex = index);
       ShellNavigationService.syncState(
         currentTabIndex: _currentIndex,
-        showRepoTab: showStore,
+        tabs: _tabs,
       );
       if (!isAndroidTv) FocusManager.instance.primaryFocus?.unfocus();
       if (context.isMornye || isAndroidTv) {
@@ -690,13 +748,11 @@ class _MainShellState extends ConsumerState<MainShell>
     _mornyeChrome.expand();
     if (_currentIndex != index) {
       ref.read(previewPlayerProvider.notifier).stop();
+      _tabLeftBehind = null;
       setState(() => _currentIndex = index);
-      final showStore = ref.read(
-        settingsProvider.select((s) => s.showExtensionStore),
-      );
       ShellNavigationService.syncState(
         currentTabIndex: _currentIndex,
-        showRepoTab: showStore,
+        tabs: _tabs,
       );
       FocusManager.instance.primaryFocus?.unfocus();
     }
@@ -726,12 +782,9 @@ class _MainShellState extends ConsumerState<MainShell>
   /// The navigators a back press pops from, in [_handleBackPress]'s order.
   Iterable<NavigatorState?> _backNavigators() {
     if (!mounted) return const [];
-    final showStore = ref.read(
-      settingsProvider.select((s) => s.showExtensionStore),
-    );
     return [
       Navigator.of(context, rootNavigator: true),
-      _navigatorForTab(_currentIndex, showStore),
+      _navigatorForTab(_currentIndex),
     ];
   }
 
@@ -743,10 +796,7 @@ class _MainShellState extends ConsumerState<MainShell>
       return;
     }
 
-    final showStore = ref.read(
-      settingsProvider.select((s) => s.showExtensionStore),
-    );
-    final currentNavigator = _navigatorForTab(_currentIndex, showStore);
+    final currentNavigator = _navigatorForTab(_currentIndex);
     final handledByCurrentNavigator =
         await currentNavigator?.maybePop() ?? false;
     if (handledByCurrentNavigator) {
@@ -757,7 +807,7 @@ class _MainShellState extends ConsumerState<MainShell>
     if (!mounted) return;
 
     final trackState = ref.read(trackProvider);
-    final isSearchTab = _currentIndex == _searchIndex(showStore);
+    final isSearchTab = _tabAt(_currentIndex) == ShellTab.search;
 
     if (isSearchTab &&
         trackState.isShowingRecentAccess &&
@@ -816,33 +866,24 @@ class _MainShellState extends ConsumerState<MainShell>
       unawaited(PlatformBridge.exitApp());
     } else {
       _lastBackPress = now;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(context.l10n.pressBackAgainToExit),
-          duration: const Duration(seconds: 2),
-          behavior: SnackBarBehavior.floating,
-        ),
+      showAppSnackBar(
+        context,
+        content: Text(context.l10n.pressBackAgainToExit),
+        duration: const Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
       );
     }
   }
 
-  ShellTab _tabForIndex(int index, bool showStore) {
-    if (index == 0) return ShellTab.home;
-    if (index == 1) return ShellTab.library;
-    if (showStore && index == 2) return ShellTab.repository;
-    if (index == _searchIndex(showStore)) return ShellTab.search;
-    return ShellTab.settings;
-  }
-
   List<DesktopDestination> _desktopDestinations({
-    required bool showStore,
+    required List<ShellTab> tabs,
     required int queueCount,
     required int repoUpdatesCount,
   }) {
     final l10n = context.l10n;
     final mornye = context.isMornye;
     return [
-      for (final tab in desktopDestinationTabs(showStore: showStore))
+      for (final tab in tabs)
         switch (tab) {
           ShellTab.home => DesktopDestination(
             tab: tab,
@@ -860,6 +901,16 @@ class _MainShellState extends ConsumerState<MainShell>
                 : Icons.library_music,
             label: l10n.navLibrary,
             badgeCount: queueCount,
+          ),
+          ShellTab.radio => DesktopDestination(
+            tab: tab,
+            icon: mornye
+                ? CupertinoIcons.dot_radiowaves_left_right
+                : Icons.radio_outlined,
+            selectedIcon: mornye
+                ? CupertinoIcons.dot_radiowaves_left_right
+                : Icons.radio,
+            label: l10n.navRadio,
           ),
           ShellTab.repository => DesktopDestination(
             tab: tab,
@@ -992,7 +1043,7 @@ class _MainShellState extends ConsumerState<MainShell>
             PageRouteBuilder<void>(
               transitionDuration: Duration.zero,
               reverseTransitionDuration: Duration.zero,
-              pageBuilder: (_, _, _) => page,
+              pageBuilder: (_, _, _) => SidebarRootPage(child: page),
             ),
           ),
         );
@@ -1046,15 +1097,14 @@ class _MainShellState extends ConsumerState<MainShell>
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  NavigatorState? _navigatorForTab(int index, bool showStore) {
-    if (index == 0) return _homeTabNavigatorKey.currentState;
-    if (index == 1) return _libraryTabNavigatorKey.currentState;
-    if (showStore && index == 2) return _repoTabNavigatorKey.currentState;
-    if (index == _searchIndex(showStore)) {
-      return _searchTabNavigatorKey.currentState;
-    }
-    return null;
-  }
+  NavigatorState? _navigatorForTab(int index) => switch (_tabAt(index)) {
+    ShellTab.home => _homeTabNavigatorKey.currentState,
+    ShellTab.library => _libraryTabNavigatorKey.currentState,
+    ShellTab.radio => ShellNavigationService.radioTabNavigatorKey.currentState,
+    ShellTab.repository => _repoTabNavigatorKey.currentState,
+    ShellTab.search => _searchTabNavigatorKey.currentState,
+    ShellTab.settings => null,
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -1095,12 +1145,25 @@ class _MainShellState extends ConsumerState<MainShell>
     final showStore = ref.watch(
       settingsProvider.select((s) => s.showExtensionStore),
     );
+    final showRadio = ref.watch(
+      settingsProvider.select((s) => s.showsRadioTab),
+    );
     final heroAnimationsEnabled = ref.watch(
       settingsProvider.select((s) => s.heroAnimationsEnabled),
     );
+    final settingsTab = shellSettingsIsTab(
+      mornye: context.isMornye,
+      showRadio: showRadio,
+    );
+    final order = shellTabOrder(
+      showRadio: showRadio,
+      showStore: showStore,
+      settingsTab: settingsTab,
+    );
+    _followTabOrder(order);
     ShellNavigationService.syncState(
       currentTabIndex: _currentIndex,
-      showRepoTab: showStore,
+      tabs: order,
     );
 
     final tabs = <Widget>[
@@ -1124,6 +1187,13 @@ class _MainShellState extends ConsumerState<MainShell>
           child: const _LibraryTabRoot(),
         ),
       ),
+      if (showRadio)
+        _TabNavigator(
+          key: const ValueKey('tab-radio'),
+          navigatorKey: ShellNavigationService.radioTabNavigatorKey,
+          heroAnimationsEnabled: heroAnimationsEnabled,
+          child: const RadioTab(),
+        ),
       if (showStore)
         _TabNavigator(
           key: const ValueKey('tab-repo'),
@@ -1139,9 +1209,8 @@ class _MainShellState extends ConsumerState<MainShell>
         heroAnimationsEnabled: heroAnimationsEnabled,
         child: const HomeTab(mode: HomeTabMode.search),
       ),
-      // Mornye phones open Settings as a page instead.
-      if (!context.isMornye || _mornyeSettingsTab)
-        const SettingsTab(key: ValueKey('tab-settings')),
+      // Phones and tablets open Settings as a page instead.
+      if (settingsTab) const SettingsTab(key: ValueKey('tab-settings')),
     ];
 
     final maxIndex = tabs.length - 1;
@@ -1196,11 +1265,19 @@ class _MainShellState extends ConsumerState<MainShell>
                   itemCount: tabs.length,
                   onPageChanged: _onPageChanged,
                   physics: const NeverScrollableScrollPhysics(),
+                  // A page keeps its state when a destination before it is
+                  // shown or hidden.
+                  findChildIndexCallback: (key) {
+                    final index = order.indexOf(
+                      (key as ValueKey<ShellTab>).value,
+                    );
+                    return index < 0 ? null : index;
+                  },
                   // TickerMode mutes animations and lets visibility-aware widgets
                   // (e.g. MotionHeaderBanner) pause when their tab is hidden;
                   // kept-alive pages otherwise keep running offscreen.
                   itemBuilder: (context, index) => _KeepAliveTabPage(
-                    key: ValueKey('page-$index'),
+                    key: ValueKey(order[index]),
                     child: TickerMode(
                       enabled: index == _currentIndex,
                       // Kept-alive hidden pages keep their last size, so
@@ -1232,9 +1309,9 @@ class _MainShellState extends ConsumerState<MainShell>
               child: SelectionOverlayHost(child: pageView),
               builder: (context, ref, body) => TvShell(
                 destinations: _navigationDestinations(
+                  tabs: order,
                   queuedCount: _watchQueuedCount(ref),
                   repoUpdatesCount: _watchRepoUpdatesCount(ref),
-                  showStore: showStore,
                 ),
                 selectedIndex: selectedDestination,
                 onSelected: _onNavTap,
@@ -1250,7 +1327,7 @@ class _MainShellState extends ConsumerState<MainShell>
       // Desktop windows: a rail (Material) or source-list sidebar (Mornye)
       // with a persistent player; no bottom tabs or touch gestures.
       final mornye = context.isMornye;
-      final selectedTab = _tabForIndex(selectedDestination, showStore);
+      final selectedTab = order[selectedDestination];
       return DownloadQueueFeedback(
         child: DesktopLinkTransferNotices(
           child: Scaffold(
@@ -1261,7 +1338,7 @@ class _MainShellState extends ConsumerState<MainShell>
                 final queuedCount = _watchQueuedCount(ref);
                 return DesktopShellLayout(
                   destinations: _desktopDestinations(
-                    showStore: showStore,
+                    tabs: order,
                     // Mornye shows the queue on its Downloads link instead.
                     queueCount: mornye ? 0 : queuedCount,
                     repoUpdatesCount: _watchRepoUpdatesCount(ref),
@@ -1284,6 +1361,7 @@ class _MainShellState extends ConsumerState<MainShell>
     }
 
     final shell = SelectionOverlayHost(
+      bottomBarKey: _bottomBarKey,
       child: BackButtonListener(
         onBackButtonPressed: () async {
           await _handleBackPress();
@@ -1296,9 +1374,9 @@ class _MainShellState extends ConsumerState<MainShell>
             ref,
             pageView: pageView!,
             destinations: _navigationDestinations(
+              tabs: order,
               queuedCount: _watchQueuedCount(ref),
               repoUpdatesCount: _watchRepoUpdatesCount(ref),
-              showStore: showStore,
             ),
             selectedDestination: selectedDestination,
             maxIndex: maxIndex,
@@ -1313,97 +1391,118 @@ class _MainShellState extends ConsumerState<MainShell>
     );
   }
 
-  /// Phone, tablet and TV destinations, with the download count on Library.
+  /// Phone, tablet and TV destinations in [tabs] order, with the download
+  /// count on Library.
   List<NavigationDestination> _navigationDestinations({
+    required List<ShellTab> tabs,
     required int queuedCount,
     required int repoUpdatesCount,
-    required bool showStore,
   }) {
     final l10n = context.l10n;
+    final mornye = context.isMornye;
     return <NavigationDestination>[
-      NavigationDestination(
-        icon: AppIcon(
-          context.isMornye ? CupertinoIcons.house_fill : Icons.home_outlined,
-        ),
-        selectedIcon: BouncingIcon(child: const AppIcon(Icons.home)),
-        label: l10n.navHome,
-      ),
-      NavigationDestination(
-        icon: context.isMornye
-            ? MornyeNavigationIcon(
-                icon: CupertinoIcons.square_stack_fill,
-                badgeCount: queuedCount,
-              )
-            : AnimatedBadge(
+      for (final tab in tabs)
+        switch (tab) {
+          ShellTab.home => NavigationDestination(
+            icon: AppIcon(
+              mornye ? CupertinoIcons.house_fill : Icons.home_outlined,
+            ),
+            selectedIcon: BouncingIcon(child: const AppIcon(Icons.home)),
+            label: l10n.navHome,
+          ),
+          ShellTab.library => NavigationDestination(
+            icon: mornye
+                ? MornyeNavigationIcon(
+                    icon: CupertinoIcons.square_stack_fill,
+                    badgeCount: queuedCount,
+                  )
+                : AnimatedBadge(
+                    count: queuedCount,
+                    child: Badge(
+                      isLabelVisible: queuedCount > 0,
+                      label: Text('$queuedCount'),
+                      child: const AppIcon(Icons.library_music_outlined),
+                    ),
+                  ),
+            selectedIcon: SlidingIcon(
+              child: AnimatedBadge(
                 count: queuedCount,
                 child: Badge(
                   isLabelVisible: queuedCount > 0,
                   label: Text('$queuedCount'),
-                  child: const AppIcon(Icons.library_music_outlined),
+                  child: const AppIcon(Icons.library_music),
                 ),
               ),
-        selectedIcon: SlidingIcon(
-          child: AnimatedBadge(
-            count: queuedCount,
-            child: Badge(
-              isLabelVisible: queuedCount > 0,
-              label: Text('$queuedCount'),
-              child: const AppIcon(Icons.library_music),
             ),
+            label: l10n.navLibrary,
           ),
-        ),
-        label: l10n.navLibrary,
-      ),
-      if (showStore)
-        NavigationDestination(
-          icon: context.isMornye
-              ? MornyeNavigationIcon(
-                  icon: CupertinoIcons.square_grid_2x2,
-                  badgeCount: repoUpdatesCount,
-                )
-              : AnimatedBadge(
-                  count: repoUpdatesCount,
-                  child: Badge(
-                    isLabelVisible: repoUpdatesCount > 0,
-                    label: Text('$repoUpdatesCount'),
-                    child: const AppIcon(Icons.extension_outlined),
+          ShellTab.radio => NavigationDestination(
+            icon: AppIcon(
+              mornye
+                  ? CupertinoIcons.dot_radiowaves_left_right
+                  : Icons.radio_outlined,
+            ),
+            selectedIcon: BouncingIcon(child: const AppIcon(Icons.radio)),
+            label: l10n.navRadio,
+          ),
+          ShellTab.repository => NavigationDestination(
+            icon: mornye
+                ? MornyeNavigationIcon(
+                    icon: CupertinoIcons.square_grid_2x2,
+                    badgeCount: repoUpdatesCount,
+                  )
+                : AnimatedBadge(
+                    count: repoUpdatesCount,
+                    child: Badge(
+                      isLabelVisible: repoUpdatesCount > 0,
+                      label: Text('$repoUpdatesCount'),
+                      child: const AppIcon(Icons.extension_outlined),
+                    ),
                   ),
+            selectedIcon: BouncingIcon(
+              child: AnimatedBadge(
+                count: repoUpdatesCount,
+                child: Badge(
+                  isLabelVisible: repoUpdatesCount > 0,
+                  label: Text('$repoUpdatesCount'),
+                  child: const AppIcon(Icons.extension),
                 ),
-          selectedIcon: BouncingIcon(
-            child: AnimatedBadge(
-              count: repoUpdatesCount,
-              child: Badge(
-                isLabelVisible: repoUpdatesCount > 0,
-                label: Text('$repoUpdatesCount'),
-                child: const AppIcon(Icons.extension),
               ),
             ),
+            label: l10n.navStore,
           ),
-          label: l10n.navStore,
-        ),
-      if (context.isMornye)
-        NavigationDestination(
-          icon: const Icon(CupertinoIcons.search),
-          label: l10n.mornyeSearch,
-        )
-      else ...[
-        NavigationDestination(
-          // Home's search field moved here; people who had it are shown once.
-          icon: const SearchMovedHintAnchor(child: AppIcon(Icons.search)),
-          selectedIcon: BouncingIcon(child: const AppIcon(Icons.search)),
-          label: l10n.mornyeSearch,
-        ),
-        NavigationDestination(
-          icon: const AppIcon(Icons.settings_outlined),
-          selectedIcon: SpinIcon(child: const AppIcon(Icons.settings)),
-          label: l10n.navSettings,
-        ),
-      ],
-      if (context.isMornye && isAndroidTv)
-        NavigationDestination(
-          icon: const Icon(CupertinoIcons.gear_alt),
-          label: l10n.navSettings,
-        ),
+          ShellTab.search =>
+            mornye
+                ? NavigationDestination(
+                    icon: const Icon(CupertinoIcons.search),
+                    label: l10n.mornyeSearch,
+                  )
+                : NavigationDestination(
+                    // Home's search field moved here; people who had it are
+                    // shown once.
+                    icon: const SearchMovedHintAnchor(
+                      child: AppIcon(Icons.search),
+                    ),
+                    selectedIcon: BouncingIcon(
+                      child: const AppIcon(Icons.search),
+                    ),
+                    label: l10n.mornyeSearch,
+                  ),
+          // Only TV lists Settings here; phones open it from the profile.
+          ShellTab.settings =>
+            mornye
+                ? NavigationDestination(
+                    icon: const Icon(CupertinoIcons.gear_alt),
+                    label: l10n.navSettings,
+                  )
+                : NavigationDestination(
+                    icon: const AppIcon(Icons.settings_outlined),
+                    selectedIcon: SpinIcon(
+                      child: const AppIcon(Icons.settings),
+                    ),
+                    label: l10n.navSettings,
+                  ),
+        },
     ];
   }
 
@@ -1485,6 +1584,7 @@ class _MainShellState extends ConsumerState<MainShell>
             )
           : pageView,
       bottomNavigationBar: Builder(
+        key: _bottomBarKey,
         builder: (context) {
           if (context.isMornye) {
             final mornyeBlurEnabled = ref.watch(mornyeBlurEnabledProvider);

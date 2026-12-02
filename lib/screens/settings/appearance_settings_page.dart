@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:mornye/widgets/app_bottom_sheet.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:intl/intl.dart';
 import 'package:mornye/l10n/l10n.dart';
 import 'package:mornye/constants/language_choices.dart';
 import 'package:mornye/controllers/clickable_metadata.dart';
@@ -15,13 +14,17 @@ import 'package:mornye/theme/app_tokens.dart';
 import 'package:mornye/theme/mornye_theme.dart';
 import 'package:mornye/widgets/app_slider.dart';
 import 'package:mornye/widgets/mornye_chrome.dart';
-import 'package:mornye/widgets/slider_value_header.dart';
 import 'package:mornye/utils/adaptive_layout.dart';
 import 'package:mornye/utils/desktop_platform.dart';
 import 'package:mornye/utils/nav_bar_inset.dart';
+import 'package:mornye/widgets/settings_choice_item.dart';
+import 'package:mornye/widgets/settings_form.dart';
+import 'package:mornye/widgets/settings_form_choice.dart';
 import 'package:mornye/widgets/settings_group.dart';
+import 'package:mornye/widgets/settings_percent_slider.dart';
 import 'package:mornye/widgets/app_icon.dart';
 import 'package:mornye/widgets/app_sliver_header.dart';
+import 'package:mornye/widgets/beta_badge.dart';
 import 'package:mornye/widgets/custom_font_setting.dart';
 import 'package:mornye/widgets/desktop/desktop_window_controls.dart';
 
@@ -51,66 +54,42 @@ class AppearanceSettingsPage extends ConsumerWidget {
               title: context.l10n.appearanceStyle,
               children: [
                 for (final style in AppThemeStyle.values)
-                  ListTile(
-                    title: Wrap(
-                      spacing: 8,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          style == AppThemeStyle.mornye ? 'Mornye' : 'Material',
-                        ),
-                        if (style == AppThemeStyle.mornye)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Theme.of(
-                                context,
-                              ).colorScheme.primary.withValues(alpha: 0.12),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              'Beta',
-                              style: TextStyle(
-                                color: Theme.of(context).colorScheme.primary,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                    leading: context.isMornye
-                        ? null
-                        : AppIcon(
-                            style == AppThemeStyle.mornye
-                                ? Icons.music_note_outlined
-                                : Icons.palette_outlined,
-                          ),
-                    trailing: themeSettings.style == style
-                        ? AppIcon(
-                            Icons.check_circle,
-                            color: Theme.of(context).colorScheme.primary,
-                          )
+                  // The standard row, so the pair lines up with every other
+                  // Settings row.
+                  SettingsItem(
+                    title: style == AppThemeStyle.mornye
+                        ? 'Mornye'
+                        : 'Material',
+                    titleTrailing: style == AppThemeStyle.mornye
+                        ? const BetaBadge()
                         : null,
+                    icon: style == AppThemeStyle.mornye
+                        ? Icons.music_note_outlined
+                        : Icons.palette_outlined,
+                    trailing: SettingsChoiceMark(
+                      selected: themeSettings.style == style,
+                      icon: Icons.check_circle,
+                    ),
                     selected: themeSettings.style == style,
                     onTap: () =>
                         ref.read(themeProvider.notifier).setStyle(style),
+                    showDivider: style != AppThemeStyle.values.last,
                   ),
               ],
             ),
 
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: 16 + wideListInset(context),
-                  vertical: 8,
+            // The preview draws a phone's tab bar, which the desktop window
+            // does not have, so the Settings form leaves it out.
+            if (!MornyeSettingsForm.of(context))
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 16 + wideListInset(context),
+                    vertical: 8,
+                  ),
+                  child: _ThemePreviewCard(),
                 ),
-                child: _ThemePreviewCard(),
               ),
-            ),
 
             if (themeSettings.style == AppThemeStyle.mornye)
               ...settingsSectionSlivers(

@@ -1,4 +1,5 @@
 import 'package:audio_service/audio_service.dart' show MediaItem;
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
@@ -26,7 +27,10 @@ import 'package:mornye/screens/settings/home_layout_page.dart';
 import 'package:mornye/services/weekly_releases.dart';
 import 'package:mornye/theme/app_theme.dart';
 import 'package:mornye/theme/mornye_theme.dart';
+import 'package:mornye/utils/desktop_platform.dart';
 import 'package:mornye/widgets/app_switch.dart';
+import 'package:mornye/widgets/audio_quality_badges.dart' show ExplicitCutMark;
+import 'package:mornye/widgets/settings_form.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fixed_settings.dart';
@@ -42,7 +46,10 @@ final _song = UnifiedLibraryItem.fromLocalLibrary(
   ),
 );
 
-List<Override> _overrides(AppSettings settings) => [
+List<Override> _overrides(
+  AppSettings settings, {
+  List<UnifiedLibraryItem>? songs,
+}) => [
   homeRecommendationsProvider.overrideWith((ref) async => const <Track>[]),
   homeNewReleasesProvider.overrideWith(
     (ref) => Stream.value(const <WeeklyRelease>[]),
@@ -56,7 +63,7 @@ List<Override> _overrides(AppSettings settings) => [
   libraryMixesProvider.overrideWith((ref) async => const []),
   homeTopPicksProvider.overrideWith((ref) async => const <ExploreItem>[]),
   homeRecentlyAddedProvider.overrideWith(
-    (ref) async => (items: [_song], trackCount: 1),
+    (ref) async => (items: songs ?? [_song], trackCount: songs?.length ?? 1),
   ),
   homeRecentlyPlayedProvider.overrideWith((ref) async => const []),
   homeOnRepeatProvider.overrideWith((ref) async => const []),
@@ -74,8 +81,12 @@ Widget _app(
   required AppSettings settings,
   bool mornye = false,
   List<Override> overrides = const [],
+  List<UnifiedLibraryItem>? songs,
 }) => ProviderScope(
-  overrides: [..._overrides(settings), ...overrides],
+  overrides: [
+    ..._overrides(settings, songs: songs),
+    ...overrides,
+  ],
   child: MaterialApp(
     theme: mornye ? MornyeTheme.build(Brightness.dark) : AppTheme.dark(),
     localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -98,13 +109,20 @@ Future<void> _open(
   ),
   bool mornye = false,
   List<Override> overrides = const [],
+  List<UnifiedLibraryItem>? songs,
 }) async {
   SharedPreferences.setMockInitialValues({});
   tester.view.physicalSize = const Size(400, 1600);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
-    _app(page, settings: settings, mornye: mornye, overrides: overrides),
+    _app(
+      page,
+      settings: settings,
+      mornye: mornye,
+      overrides: overrides,
+      songs: songs,
+    ),
   );
   await _settle(tester);
 }
@@ -210,6 +228,20 @@ void main() {
       expect(settings.homeShows(HomeSection.continueListening), isFalse);
       expect(settings.homeShows(HomeSection.recommended), isFalse);
       expect(settings.homeShows(HomeSection.shortcuts), isTrue);
+    });
+
+    test('Hi-Res is offered only where a DAC or exclusive output plays', () {
+      for (final mornye in [false, true]) {
+        expect(HomeSection.hiRes.availableIn(mornye: mornye), isTrue);
+        expect(
+          HomeSection.hiRes.availableIn(mornye: mornye, player: false),
+          isFalse,
+        );
+        expect(
+          HomeSection.hiRes.availableIn(mornye: mornye, ios: true),
+          isFalse,
+        );
+      }
     });
   });
 
@@ -369,6 +401,54 @@ void main() {
       );
     });
 
+    testWidgets('the desktop form lists checkboxes with small handles', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1100, 1400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _app(
+          const MornyeSettingsForm(child: HomeLayoutPage()),
+          settings: const AppSettings(
+            homeFeedProvider: AppSettings.homeFeedProviderOff,
+          ),
+          mornye: true,
+        ),
+      );
+      await _settle(tester);
+      expect(find.byType(AppSwitch), findsNothing);
+      expect(find.byType(SettingsFormCheckRow), findsWidgets);
+      final handles = find.byType(ReorderableDragStartListener);
+      expect(tester.getSize(handles.first), const Size.square(22));
+
+      await tester.tap(find.text('Recently added'));
+      await _settle(tester);
+      expect(
+        _settingsOf(tester, HomeLayoutPage).homeLayout.hidden,
+        contains('recentlyAdded'),
+      );
+
+      // Top Picks is Mornye's first section; drag it under Recently Played.
+      final gesture = await tester.startGesture(
+        tester.getCenter(handles.first),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      for (var step = 0; step < 6; step++) {
+        await gesture.moveBy(const Offset(0, 12));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await gesture.up();
+      await _settle(tester);
+      expect(tester.takeException(), isNull);
+      final sections = _settingsOf(tester, HomeLayoutPage).homeLayout.sections;
+      expect(
+        sections.indexOf(HomeSection.recentlyPlayed),
+        lessThan(sections.indexOf(HomeSection.topPicks)),
+      );
+    });
+
     testWidgets('Reset Home brings the shipped Home back', (tester) async {
       await _open(
         tester,
@@ -389,6 +469,75 @@ void main() {
       final settings = _settingsOf(tester, HomeLayoutPage);
       expect(settings.homeLayout, const HomeLayout());
       expect(settings.homeContinueListening, isTrue);
+    });
+
+    testWidgets('the Material desktop keeps pins out of Shortcuts\' line', (
+      tester,
+    ) async {
+      debugDesktopPlatformOverride = true;
+      addTearDown(() => debugDesktopPlatformOverride = null);
+      await _open(tester, const HomeLayoutPage());
+      expect(tester.takeException(), isNull);
+      expect(find.text('Pinned'), findsOneWidget);
+      expect(
+        find.text('Quick ways into tools and collections'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('what you pinned'), findsNothing);
+    });
+
+    testWidgets('Mornye\'s Reset Home promises no shortcuts', (tester) async {
+      await _open(tester, const HomeLayoutPage(), mornye: true);
+      await tester.scrollUntilVisible(find.text('Reset Home'), 200);
+      await tester.ensureVisible(find.text('Reset Home'));
+      await tester.pump();
+      await tester.tap(find.text('Reset Home'));
+      await _settle(tester);
+      expect(find.textContaining('What you pinned stays'), findsOneWidget);
+      expect(find.textContaining('shortcuts'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('an explicit song under its cover', () {
+    const title = 'An explicit song with a title far too long for its tile';
+    final loud = UnifiedLibraryItem.fromLocalLibrary(
+      LocalLibraryItem(
+        id: 'loud',
+        trackName: title,
+        artistName: 'Artist',
+        albumName: 'Album',
+        filePath: '/music/loud.flac',
+        scannedAt: DateTime.utc(2026, 10, 1),
+        explicit: true,
+      ),
+    );
+
+    testWidgets('has no mark on a phone', (tester) async {
+      await _open(tester, _home, mornye: true, songs: [loud, _song]);
+      expect(find.text(title), findsOneWidget);
+      expect(find.byType(ExplicitCutMark), findsNothing);
+    });
+
+    testWidgets('keeps its mark on a Mornye computer', (tester) async {
+      debugDesktopPlatformOverride = true;
+      addTearDown(() => debugDesktopPlatformOverride = null);
+      await _open(tester, _home, mornye: true, songs: [loud, _song]);
+      expect(find.byType(ExplicitCutMark), findsOneWidget);
+      // The title is cut short before the mark, so the mark stays.
+      final paragraph = tester.renderObject<RenderParagraph>(find.text(title));
+      expect(paragraph.didExceedMaxLines, isTrue);
+      expect(
+        tester.getRect(find.byType(ExplicitCutMark)).left,
+        greaterThan(tester.getRect(find.text(title)).right),
+      );
+      expect(find.bySemanticsLabel(RegExp('$title.*Explicit')), findsOne);
+      // 204pt covers 20pt apart, as on the reference app's Home.
+      expect(
+        tester.getTopLeft(find.text('Example song')).dx -
+            tester.getTopLeft(find.text(title)).dx,
+        224,
+      );
     });
   });
 

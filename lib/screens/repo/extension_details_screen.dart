@@ -78,6 +78,22 @@ class _ExtensionDetailsScreenState
                   ),
                 ),
               ),
+            // The store row warns about this too; say it before Install.
+            if (liveExtension.requiresNewerApp)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding:
+                      const EdgeInsets.fromLTRB(16, 0, 16, 16) +
+                      EdgeInsets.symmetric(horizontal: wideListInset(context)),
+                  child: ErrorCard(
+                    key: const ValueKey('store-requires-newer-app'),
+                    error: context.l10n.storeRequiresNewerApp(
+                      liveExtension.minAppVersion ?? '',
+                    ),
+                    colorScheme: colorScheme,
+                  ),
+                ),
+              ),
             _buildSectionHeader(
               context,
               context.l10n.aboutTitle,
@@ -667,7 +683,7 @@ class _ExtensionDetailsScreenState
         content: Text(
           success
               ? context.l10n.snackbarExtensionInstalled(ext.displayName)
-              : context.l10n.snackbarFailedToInstall,
+              : _failureMessage(context.l10n.snackbarFailedToInstall),
         ),
         behavior: SnackBarBehavior.floating,
       );
@@ -685,11 +701,22 @@ class _ExtensionDetailsScreenState
         content: Text(
           success
               ? context.l10n.snackbarExtensionUpdated(ext.displayName)
-              : context.l10n.snackbarFailedToUpdate,
+              : _failureMessage(context.l10n.snackbarFailedToUpdate),
         ),
         behavior: SnackBarBehavior.floating,
       );
     }
+  }
+
+  /// [failed] with the reason the store or the extension system kept.
+  String _failureMessage(String failed) {
+    final error =
+        ref.read(repoProvider).error ?? ref.read(extensionProvider).error;
+    if (error == null || error.trim().isEmpty) return failed;
+    return context.l10n.storeActionFailedReason(
+      failed,
+      context.friendlyError(error),
+    );
   }
 
   Future<void> _uninstallExtension(RepoExtension ext) async {
@@ -705,9 +732,31 @@ class _ExtensionDetailsScreenState
     );
 
     if (confirm) {
-      await ref.read(extensionProvider.notifier).removeExtension(ext.id);
+      final removed = await ref
+          .read(extensionProvider.notifier)
+          .removeExtension(ext.id);
+      if (!mounted) return;
+      if (!removed) {
+        // Stay on the page: the extension is still installed.
+        showAppSnackBar(
+          context,
+          content: Text(
+            context.l10n.extensionRemoveFailed(
+              ext.displayName,
+              context.friendlyError(ref.read(extensionProvider).error),
+            ),
+          ),
+          behavior: SnackBarBehavior.floating,
+        );
+        return;
+      }
       await ref.read(repoProvider.notifier).refresh();
       if (mounted) {
+        showAppSnackBar(
+          context,
+          content: Text(context.l10n.extensionRemoved(ext.displayName)),
+          behavior: SnackBarBehavior.floating,
+        );
         Navigator.pop(context);
       }
     }

@@ -4,16 +4,23 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
-    show AdaptiveGlass, GlassBackdropGroup, GlassBodyMode, LiquidGlassSettings;
+    show
+        AdaptiveGlass,
+        GlassAccessibilityData,
+        GlassBackdropGroup,
+        GlassBodyMode,
+        LiquidGlassSettings;
 import 'package:mornye/models/settings.dart';
 import 'package:mornye/models/theme_settings.dart';
 import 'package:mornye/providers/runtime_profile_provider.dart';
 import 'package:mornye/providers/settings_provider.dart';
 import 'package:mornye/theme/mornye_theme.dart';
 import 'package:mornye/utils/adaptive_layout.dart';
+import 'package:mornye/widgets/app_bottom_sheet.dart';
 import 'package:mornye/widgets/app_switch.dart';
 import 'package:mornye/widgets/extension_repo_card.dart';
 import 'package:mornye/widgets/mornye_chrome.dart';
+import 'package:mornye/widgets/mornye_glass_preparation.dart';
 import 'package:mornye/widgets/mornye_liquid_backdrop.dart';
 import 'package:mornye/widgets/mornye_selection_pill.dart';
 
@@ -45,6 +52,56 @@ MornyeGlassLevel _levelFor({
 }
 
 void main() {
+  const content = SizedBox(width: 80, height: 40);
+  for (final (name, widget) in [
+    ('glass preparation', const MornyeGlassPreparation(child: content)),
+    ('warmup panel', const MornyeGlassPanel.overlay(child: content)),
+  ]) {
+    testWidgets('$name respects motion settings without a View', (
+      tester,
+    ) async {
+      MornyeGlass.debugShaderFilterSupport = true;
+      addTearDown(() => MornyeGlass.debugShaderFilterSupport = null);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            mornyeGlassLevelProvider.overrideWithValue(MornyeGlassLevel.liquid),
+          ],
+          child: MaterialApp(
+            theme: MornyeTheme.build(Brightness.dark),
+            home: LookupBoundary(child: widget),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      final context = tester.element(find.byWidget(content));
+      expect(View.maybeOf(context), isNull);
+      if (widget is MornyeGlassPanel) {
+        expect(find.byType(AdaptiveGlass), findsOneWidget);
+      }
+      for (final (disableAnimations, reduceMotion) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (false, false),
+      ]) {
+        tester.platformDispatcher.accessibilityFeaturesTestValue =
+            FakeAccessibilityFeatures(
+              disableAnimations: disableAnimations,
+              reduceMotion: reduceMotion,
+            );
+        await tester.pump();
+        expect(
+          GlassAccessibilityData.of(context).reduceMotion,
+          disableAnimations || reduceMotion,
+        );
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+  }
+
   for (final brightness in Brightness.values) {
     for (final reduceMotion in [false, true]) {
       testWidgets(
@@ -563,8 +620,10 @@ void main() {
       final changes = await pumpSwitch(tester);
       final center = tester.getCenter(find.byType(AppSwitch));
       final gesture = await tester.startGesture(center);
-      await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+      expect(lens, findsNothing);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pumpAndSettle();
       final start = tester.getCenter(lens).dx;
       for (var step = 0; step < 10; step++) {
         await gesture.moveBy(const Offset(5, 0));
@@ -573,6 +632,11 @@ void main() {
       // The whole 22 dp travel, under the finger.
       final scale = AdaptiveUiScale.of(tester.element(find.byType(AppSwitch)));
       expect(tester.getCenter(lens).dx, closeTo(start + 22 * scale, 0.01));
+      await tester.pumpAndSettle();
+      final glass = tester.widget<AdaptiveGlass>(lens);
+      await gesture.moveBy(const Offset(-3, 0));
+      await tester.pump();
+      expect(tester.widget<AdaptiveGlass>(lens), same(glass));
       expect(changes, isEmpty);
       await gesture.up();
       await tester.pumpAndSettle();
@@ -588,8 +652,8 @@ void main() {
       final gesture = await tester.startGesture(
         tester.getCenter(find.byType(AppSwitch)),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpAndSettle();
       expect(lens, findsOneWidget);
       // The list wins the pointer while the finger stays down.
       for (var step = 0; step < 6; step++) {
@@ -744,12 +808,21 @@ void main() {
         expect(tinted.frost, material.frost);
         expect(tinted.bodyMode, GlassBodyMode.clear);
 
-        final thinned = await lensAt(1);
-        // The color is what keeps labels readable, so only the frost thins.
-        expect(thinned.glassColor, material.glassColor);
-        expect(thinned.frost, lessThan(material.frost));
-        expect(thinned.blur, material.blur);
+        // Above the default the frost thins on the way to clear glass.
+        final thinned = await lensAt(0.9);
+        expect(thinned.frost, inExclusiveRange(0, material.frost));
         expect(thinned.bodyMode, material.bodyMode);
+
+        // The clearest setting has no frost: a plain blur stands in for it
+        // and the material's color thins. The body that pulls a bright
+        // backdrop down under white labels stays.
+        final clear = await lensAt(1);
+        expect(clear.frost, 0);
+        expect(clear.blur, greaterThan(material.blur));
+        expect(clear.glassColor.a, lessThan(material.glassColor.a));
+        expect(clear.glassColor.a, greaterThan(0));
+        expect(clear.bodyMode, material.bodyMode);
+        expect(clear.bodyShade, material.bodyShade);
 
         // A neutral tint is only density, which the material sets itself. A
         // colored one is a meaning, such as a state, and stays.
@@ -952,5 +1025,45 @@ void main() {
     expect(window.size.width, closeTo(400, 0.001));
     expect(window.devicePixelRatio, closeTo(2, 0.001));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a sheet blurs its backdrop and mounts no lens', (tester) async {
+    MornyeGlass.debugShaderFilterSupport = true;
+    addTearDown(() => MornyeGlass.debugShaderFilterSupport = null);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          mornyeGlassLevelProvider.overrideWithValue(MornyeGlassLevel.liquid),
+        ],
+        child: MaterialApp(
+          theme: MornyeTheme.build(Brightness.dark),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showAppModalBottomSheet<void>(
+                  context: context,
+                  builder: (_) => const SizedBox(height: 300),
+                ),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    final sheet = find.byType(MornyeGlassPanel);
+    expect(sheet, findsOneWidget);
+    // The lens costs by the pixel, and a sheet can cover the screen.
+    expect(
+      find.descendant(of: sheet, matching: find.byType(AdaptiveGlass)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: sheet, matching: find.byType(BackdropFilter)),
+      findsOneWidget,
+    );
   });
 }

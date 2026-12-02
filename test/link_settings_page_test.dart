@@ -21,8 +21,10 @@ import 'package:mornye/services/link/link_transfers.dart';
 import 'package:mornye/theme/mornye_theme.dart';
 import 'package:mornye/widgets/app_alert_dialog.dart';
 import 'package:mornye/widgets/link/link_metadata_update_page.dart';
+import 'package:mornye/widgets/link/link_row_action.dart';
 import 'package:mornye/widgets/link/link_transfer_tile.dart';
 import 'package:mornye/widgets/link/link_transfers_view.dart';
+import 'package:mornye/widgets/mornye_chrome.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/link_client_fakes.dart';
@@ -350,6 +352,14 @@ void main() {
           expect(harness.pairing.pins, ['123456']);
           expect(find.byType(LinkPinDialog), findsNothing);
           expect(find.text(_l10n.linkPaired('Desktop b')), findsOneWidget);
+          // The message wears the style's own chrome, as on the other pages.
+          expect(
+            find.ancestor(
+              of: find.text(_l10n.linkPaired('Desktop b')),
+              matching: find.byType(MornyeGlassPanel),
+            ),
+            mornye ? findsOneWidget : findsNothing,
+          );
           expect(find.text(_l10n.linkPairedSection), findsOneWidget);
           expect(harness.sessions.single.server.serverId, 'b');
           expect(harness.sessions.single.server.typedAddress, isFalse);
@@ -369,9 +379,16 @@ void main() {
           );
           expect(harness.bridge.librarySources.values, everyElement(isFalse));
           expect(harness.sessions.single.disposed, isFalse);
+          // The greyed switch below says why.
+          expect(
+            find.text(_l10n.linkHideDisconnectedNeedsSongs),
+            findsOneWidget,
+          );
           await tester.tap(computerSongs);
           await _settle(tester);
           expect(harness.bridge.librarySources.values, everyElement(isTrue));
+          expect(find.text(_l10n.linkHideDisconnectedNeedsSongs), findsNothing);
+          expect(find.text(_l10n.linkHideDisconnectedSubtitle), findsOneWidget);
 
           final follow = find.text(_l10n.linkFollowDesktopTitle);
           await tester.ensureVisible(follow);
@@ -564,6 +581,60 @@ void main() {
       await _settle(tester);
       expect(find.byKey(LinkPhoneHostSection.contentKey), findsNothing);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    });
+
+    for (final mornye in [false, true]) {
+      testWidgets(
+        '${mornye ? 'Mornye' : 'Material'}: a tap beside Add by address keeps it',
+        (tester) async {
+          await pumpPage(tester, mornye: mornye);
+          final add = find.text(_l10n.linkAddManually);
+          await tester.scrollUntilVisible(add, 300);
+          await tester.ensureVisible(add);
+          await tester.pump();
+          await tester.tap(add);
+          await _settle(tester);
+          await tester.enterText(
+            find.byKey(LinkManualAddDialog.hostKey),
+            '10.0.0.7',
+          );
+          await tester.tapAt(const Offset(4, 4));
+          await _settle(tester);
+          expect(find.byType(LinkManualAddDialog), findsOneWidget);
+          expect(find.text('10.0.0.7'), findsOneWidget);
+          await tester.tap(find.text(_l10n.dialogCancel));
+          await _settle(tester);
+          expect(find.byType(LinkManualAddDialog), findsNothing);
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump();
+        },
+      );
+    }
+
+    testWidgets('says when a paired computer was forgotten', (tester) async {
+      await pumpPage(tester);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(LinkSettingsPage)),
+      );
+      final record = await container
+          .read(linkClientControllerProvider.notifier)
+          .pair(linkTestTarget('a'), '123456');
+      await _settle(tester);
+      final name = record.name;
+
+      await tester.tap(find.byType(LinkRowAction));
+      await _settle(tester);
+      expect(find.text(_l10n.linkForgetTitle(name)), findsOneWidget);
+      await tester.tap(find.text(_l10n.linkForget).last);
+      await _settle(tester);
+      // Forgetting ends the session, which finishes outside the fake clock.
+      await tester.pump(const Duration(seconds: 1));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await _settle(tester);
+      expect(container.read(linkClientControllerProvider).servers, isEmpty);
+      expect(find.text(_l10n.linkForgotten(name)), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
       await tester.pump();
     });

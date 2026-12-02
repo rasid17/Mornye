@@ -3,13 +3,17 @@ import 'dart:io';
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mornye/l10n/app_localizations.dart';
+import 'package:mornye/models/settings.dart';
+import 'package:mornye/providers/settings_provider.dart';
 import 'package:mornye/screens/lyrics_share_screen.dart';
 import 'package:mornye/theme/app_theme.dart';
 import 'package:mornye/theme/mornye_theme.dart';
 import 'package:mornye/utils/lyrics_parser.dart';
 import 'package:mornye/widgets/expressive_button.dart';
+import 'package:mornye/widgets/mornye_chrome.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -234,6 +238,36 @@ void main() {
     expect(find.text('Line 6'), findsOneWidget);
   });
 
+  testWidgets('only Save shows where an image cannot be shared', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: LyricsShareScreen(
+          mediaItem: const MediaItem(id: 'track', title: 'Track'),
+          lines: const [(text: 'Line 0', background: false)],
+          initialSelection: const {0},
+          canShare: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Share'), findsNothing);
+    final save = tester.widget<ExpressiveButton>(
+      find.ancestor(
+        of: find.text('Save'),
+        matching: find.byType(ExpressiveButton),
+      ),
+    );
+    expect(save.onPressed, isNotNull);
+    expect(tester.takeException(), isNull);
+  });
+
   test('a saved card style comes back, and unknown parts fall back', () {
     const style = LyricsCardStyle(
       background: LyricsCardBackground.light,
@@ -402,18 +436,25 @@ void main() {
       addTearDown(tester.view.reset);
       final saved = <(String, int)>[];
       await tester.pumpWidget(
-        MaterialApp(
-          theme: mornye ? MornyeTheme.build(Brightness.dark) : AppTheme.light(),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: LyricsShareScreen(
-            mediaItem: const MediaItem(id: 'track', title: 'Track: one/two'),
-            lines: const [(text: 'Line 0', background: false)],
-            initialSelection: const {0},
-            saveImage: (name, png) async {
-              saved.add((name, png.length));
-              return true;
-            },
+        ProviderScope(
+          overrides: [
+            initialSettingsProvider.overrideWithValue(const AppSettings()),
+          ],
+          child: MaterialApp(
+            theme: mornye
+                ? MornyeTheme.build(Brightness.dark)
+                : AppTheme.light(),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: LyricsShareScreen(
+              mediaItem: const MediaItem(id: 'track', title: 'Track: one/two'),
+              lines: const [(text: 'Line 0', background: false)],
+              initialSelection: const {0},
+              saveImage: (name, png) async {
+                saved.add((name, png.length));
+                return true;
+              },
+            ),
           ),
         ),
       );
@@ -459,6 +500,14 @@ void main() {
       expect(saved.single.$1, 'Track_ one_two lyrics.png');
       expect(saved.single.$2, greaterThan(1000));
       expect(find.text('Lyrics card saved'), findsOneWidget);
+      // Mornye shows its glass message, not a Material snack bar.
+      expect(
+        find.ancestor(
+          of: find.text('Lyrics card saved'),
+          matching: find.byType(MornyeGlassPanel),
+        ),
+        mornye ? findsOneWidget : findsNothing,
+      );
       expect(tester.takeException(), isNull);
     });
   }

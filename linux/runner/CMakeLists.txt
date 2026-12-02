@@ -12,6 +12,7 @@ add_executable(${BINARY_NAME}
   "niri_workspace_follower.cc"
   "nvidia_graphics_workaround.cc"
   "system_unwinder.cc"
+  "url_scheme.cc"
   "wayland_subsurface_workaround.cc"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
 )

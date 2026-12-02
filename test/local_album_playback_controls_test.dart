@@ -7,8 +7,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mornye/l10n/l10n.dart';
+import 'package:mornye/models/album_track_time.dart';
 import 'package:mornye/providers/music_player_provider.dart';
 import 'package:mornye/providers/playback_provider.dart';
+import 'package:mornye/providers/settings_provider.dart';
 import 'package:mornye/screens/local_album_screen.dart';
 import 'package:mornye/services/library_database.dart';
 import 'package:mornye/theme/app_theme.dart';
@@ -118,6 +120,8 @@ Future<void> _pauseAndResume(
         albumName: 'Album',
         filePath: 'content://library/song-$number.flac',
         trackNumber: number,
+        duration: number == 1 ? 226 : null,
+        format: 'flac',
         scannedAt: DateTime(2026),
       ),
   ];
@@ -154,6 +158,17 @@ Future<void> _pauseAndResume(
   Finder row(int number) => find.byWidgetPredicate(
     (widget) => widget is AlbumTrackTile && widget.trackName == 'Song $number',
   );
+  Finder rowText(int number, String value) =>
+      find.descendant(of: row(number), matching: find.text(value));
+  expect(rowText(1, 'Artist'), findsOneWidget);
+  expect(rowText(1, '3:46'), findsOneWidget);
+  final settings = container.read(settingsProvider.notifier);
+  settings.setAlbumTrackTime(AlbumTrackTime.padded);
+  settings.setShowAlbumTrackFormat(true);
+  await tester.pump();
+  expect(rowText(1, 'Artist • FLAC'), findsOneWidget);
+  expect(rowText(1, '03:46'), findsOneWidget);
+  expect(rowText(2, '00:00'), findsNothing);
   Finder rowButton(int number) => tapPlays
       ? find.text('Song $number')
       : find.descendant(of: row(number), matching: find.byType(IconButton));

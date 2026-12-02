@@ -14,6 +14,7 @@ import 'package:mornye/theme/mornye_icons.dart';
 import 'package:mornye/widgets/mornye_artist_header.dart';
 import 'package:mornye/widgets/mornye_chrome.dart';
 import 'package:mornye/widgets/album_detail_header.dart';
+import 'package:mornye/utils/album_track_metadata.dart';
 import 'package:mornye/theme/cover_palette.dart';
 import 'package:mornye/widgets/app_bottom_sheet.dart';
 import 'package:flutter/services.dart';
@@ -661,6 +662,15 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen>
   }
 
   Track _parseTrack(Map<String, dynamic> data, {ArtistAlbum? album}) {
+    if (album != null) {
+      data = albumTrackMetadata(
+        data,
+        albumName: album.name,
+        albumId: album.id,
+        coverUrl: album.coverUrl,
+        totalTracks: album.totalTracks,
+      );
+    }
     int durationMs = 0;
     final durationValue = data['duration_ms'];
     if (durationValue is int) {
@@ -894,7 +904,10 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen>
                                 ),
                               ),
                             if (_topTracks != null && _topTracks!.isNotEmpty)
+                              // Keyed: the featured card above comes and goes
+                              // with selection, and a rebuilt pager resets.
                               SliverToBoxAdapter(
+                                key: const ValueKey('artist-popular'),
                                 child: _buildPopularSection(
                                   context,
                                   colorScheme,
@@ -945,6 +958,17 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen>
                                 compilations,
                                 colorScheme,
                                 listing: _bucket(() => _compilationsBucket),
+                              ),
+                            ),
+                          if (albums.isEmpty &&
+                              releases.isEmpty &&
+                              (_topTracks?.isEmpty ?? true))
+                            SliverToBoxAdapter(
+                              key: const ValueKey('artist-empty'),
+                              child: EmptyState(
+                                icon: Icons.album_outlined,
+                                title: context.l10n.artistNoReleasesTitle,
+                                message: context.l10n.artistNoReleasesMessage,
                               ),
                             ),
                         ],
@@ -1091,15 +1115,14 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen>
           imageUrl: imageUrl,
         );
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          added
-              ? context.l10n.collectionAddedToFavoriteArtists(widget.artistName)
-              : context.l10n.collectionRemovedFromFavoriteArtists(
-                  widget.artistName,
-                ),
-        ),
+    showAppSnackBar(
+      context,
+      content: Text(
+        added
+            ? context.l10n.collectionAddedToFavoriteArtists(widget.artistName)
+            : context.l10n.collectionRemovedFromFavoriteArtists(
+                widget.artistName,
+              ),
       ),
     );
   }

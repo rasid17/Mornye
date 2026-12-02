@@ -23,7 +23,11 @@ import 'package:mornye/providers/settings_provider.dart';
 import 'package:mornye/providers/system_volume_provider.dart';
 import 'package:mornye/screens/home_tab.dart';
 import 'package:mornye/screens/main_shell.dart';
+import 'package:mornye/widgets/profile_avatar.dart';
+import 'package:mornye/screens/podcasts/podcast_show_screen.dart';
 import 'package:mornye/screens/queue_tab.dart';
+import 'package:mornye/screens/settings/settings_tab.dart';
+import 'package:mornye/services/share_intent_service.dart';
 import 'package:mornye/services/shell_navigation_service.dart';
 import 'package:mornye/theme/app_theme.dart';
 import 'package:mornye/theme/mornye_theme.dart';
@@ -35,6 +39,7 @@ import 'package:mornye/widgets/desktop/desktop_window.dart';
 import 'package:mornye/widgets/expressive_navigation_bar.dart';
 import 'package:mornye/widgets/mini_player.dart';
 import 'package:mornye/widgets/mornye_bottom_bar.dart';
+import 'package:mornye/widgets/mornye_page_sheet.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -77,7 +82,15 @@ void main() {
     required bool desktop,
     required bool mornye,
     Stream<MediaItem?>? items,
+    ValueNotifier<bool>? style,
+    AppSettings settings = const AppSettings(
+      searchProvider: 'example',
+      hasSearchedBefore: true,
+    ),
   }) async {
+    // Whether the Mornye style is on; a test may change it while it runs.
+    final mornyeStyle = style ?? ValueNotifier(mornye);
+    if (style == null) addTearDown(mornyeStyle.dispose);
     debugDesktopPlatformOverride = desktop;
     debugDesktopTitleBarInContentOverride = false;
     tester.view.physicalSize = desktop
@@ -92,6 +105,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          initialSettingsProvider.overrideWithValue(settings),
           settingsProvider.overrideWith(_Settings.new),
           extensionProvider.overrideWith(_Extensions.new),
           exploreProvider.overrideWith(_Explore.new),
@@ -113,16 +127,102 @@ void main() {
           desktopSidebarPlaylistsProvider.overrideWithValue(const []),
           desktopSidebarProfileProvider.overrideWithValue(null),
         ],
-        child: MaterialApp.router(
-          theme: mornye ? MornyeTheme.build(Brightness.dark) : AppTheme.dark(),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          routerConfig: router,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: mornyeStyle,
+          builder: (context, mornye, _) => MaterialApp.router(
+            theme: mornye
+                ? MornyeTheme.build(Brightness.dark)
+                : AppTheme.dark(),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            routerConfig: router,
+          ),
         ),
       ),
     );
     await tester.pump();
     await settle(tester);
+  }
+
+  for (final mornye in [false, true]) {
+    for (final (tab, key) in [
+      (StartupTab.search, ShellNavigationService.searchTabNavigatorKey),
+      (StartupTab.library, ShellNavigationService.libraryTabNavigatorKey),
+      (StartupTab.radio, ShellNavigationService.radioTabNavigatorKey),
+    ]) {
+      testWidgets(
+        'starts on ${tab.name} and stays there when the preference changes (Mornye: $mornye)',
+        (tester) async {
+          await pumpShell(
+            tester,
+            desktop: tab == StartupTab.library,
+            mornye: mornye,
+            settings: AppSettings(
+              startupTab: tab,
+              showExtensionStore: mornye,
+              showRadioTab: tab == StartupTab.radio || mornye,
+              searchProvider: 'example',
+              hasSearchedBefore: true,
+            ),
+          );
+          expect(key.currentState, isNotNull);
+          expect(
+            ShellNavigationService.activeTabNavigator(),
+            same(key.currentState),
+          );
+          expect(
+            find.byKey(ValueKey('tab-${tab.name}')).last.hitTestable(),
+            findsOneWidget,
+          );
+          expect(ShellNavigationService.canNavigateBack, isFalse);
+          // Mornye ends Search's title line with the profile too.
+          if (tab == StartupTab.search) {
+            expect(
+              find.byType(HomeProfileButton).hitTestable(),
+              mornye ? findsOneWidget : findsNothing,
+            );
+          }
+
+          final container = ProviderScope.containerOf(
+            tester.element(find.byType(MainShell)),
+          );
+          await container
+              .read(settingsProvider.notifier)
+              .setStartupTab(StartupTab.home);
+          await settle(tester);
+          expect(
+            ShellNavigationService.activeTabNavigator(),
+            same(key.currentState),
+          );
+        },
+      );
+    }
+  }
+
+  for (final externalPlayer in [false, true]) {
+    testWidgets(
+      'a hidden Radio startup tab opens Home (external player: $externalPlayer)',
+      (tester) async {
+        await pumpShell(
+          tester,
+          desktop: false,
+          mornye: false,
+          settings: AppSettings(
+            startupTab: StartupTab.radio,
+            showRadioTab: externalPlayer,
+            playerMode: externalPlayer ? 'external' : 'internal',
+            searchProvider: 'example',
+            hasSearchedBefore: true,
+          ),
+        );
+        expect(find.byKey(const ValueKey('tab-radio')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('tab-home')).last.hitTestable(),
+          findsOneWidget,
+        );
+        expect(ShellNavigationService.canNavigateBack, isFalse);
+      },
+    );
   }
 
   /// Opens Library, pushes a probe page there and returns to Home, so the
@@ -283,6 +383,75 @@ void main() {
   double? tabPage(WidgetTester tester) =>
       tester.widget<PageView>(tabView()).controller!.page;
 
+  for (final mornye in [false, true]) {
+    testWidgets('a shared podcast feed opens its show on the open tab '
+        '(${mornye ? 'Mornye' : 'Material'})', (tester) async {
+      await pumpShell(tester, desktop: false, mornye: mornye);
+      // The service keeps the link for a shell that starts later.
+      addTearDown(ShareIntentService().consumePendingUrl);
+      ShareIntentService().injectUrl('feed://example.com/show/rss');
+      await settle(tester);
+      await settle(tester);
+      final show = tester.widget<PodcastShowScreen>(
+        find.byType(PodcastShowScreen),
+      );
+      expect(show.feedUrl, 'http://example.com/show/rss');
+      // Radio is off, so Home, the open tab, holds the page.
+      expect(
+        ShellNavigationService.homeTabNavigatorKey.currentState!.canPop(),
+        isTrue,
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('a desktop style change keeps the page of the marked '
+      'destination', (tester) async {
+    final style = ValueNotifier(true);
+    addTearDown(style.dispose);
+    await pumpShell(tester, desktop: true, mornye: true, style: style);
+    ShellNavigationService.requestTab(ShellTab.settings);
+    await settle(tester);
+    expect(find.byType(SettingsTab).hitTestable(), findsOneWidget);
+
+    // Material builds its pager anew; it must open on Settings, not Home.
+    style.value = false;
+    await settle(tester);
+    await settle(tester);
+    expect(find.byType(SettingsTab).hitTestable(), findsOneWidget);
+    expect(find.byType(HomeTab).hitTestable(), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('trying the Mornye style on a phone and coming back returns to '
+      'Settings', (tester) async {
+    final style = ValueNotifier(false);
+    addTearDown(style.dispose);
+    await pumpShell(tester, desktop: false, mornye: false, style: style);
+    ShellNavigationService.requestTab(ShellTab.settings);
+    await settle(tester);
+    expect(find.byType(SettingsTab).hitTestable(), findsOneWidget);
+
+    // Mornye phones have no Settings destination, so Home shows meanwhile.
+    style.value = true;
+    await settle(tester);
+    style.value = false;
+    await settle(tester);
+    await settle(tester);
+    expect(find.byType(SettingsTab).hitTestable(), findsOneWidget);
+
+    // A tab opened in between is where the person is; it stays.
+    style.value = true;
+    await settle(tester);
+    ShellNavigationService.requestTab(ShellTab.library);
+    await settle(tester);
+    style.value = false;
+    await settle(tester);
+    await settle(tester);
+    expect(find.byType(SettingsTab).hitTestable(), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   for (final desktop in [true, false]) {
     final platform = desktop ? 'desktop' : 'phone';
     testWidgets('Material destinations fade through instead of sliding '
@@ -389,6 +558,98 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  for (final mornye in [true, false]) {
+    final opens = mornye
+        ? 'Mornye opens a page sheet once'
+        : 'Material switches to the tab';
+    testWidgets('Settings on a phone: $opens', (tester) async {
+      await pumpShell(tester, desktop: false, mornye: mornye);
+      ShellNavigationService.requestTab(ShellTab.settings);
+      await settle(tester);
+      await settle(tester);
+      if (mornye) {
+        expect(find.byType(MornyePageSheetHeader), findsOneWidget);
+        // A second request while the sheet is open does nothing.
+        ShellNavigationService.requestTab(ShellTab.settings);
+        await settle(tester);
+        expect(find.byType(MornyePageSheetHeader), findsOneWidget);
+        expect(find.byType(SettingsTab), findsOneWidget);
+      } else {
+        expect(find.byType(MornyePageSheetHeader), findsNothing);
+        expect(find.byType(SettingsTab), findsOneWidget);
+        expect(find.byType(HomeTab), findsNothing);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('the Radio tab takes the place of Settings on a Material phone '
+      'and gives it back', (tester) async {
+    await pumpShell(tester, desktop: false, mornye: false);
+    final bar = find.byType(ExpressiveNavigationBar);
+    Finder destination(String label) =>
+        find.descendant(of: bar, matching: find.text(label));
+    final settings = ProviderScope.containerOf(
+      tester.element(find.byType(MainShell)),
+    ).read(settingsProvider.notifier);
+    // Off by default: Settings is in the bar and Home has no profile button.
+    expect(destination('Settings'), findsOneWidget);
+    expect(destination('Radio'), findsNothing);
+    expect(find.byType(HomeProfileButton), findsNothing);
+    ShellNavigationService.requestTab(ShellTab.settings);
+    await settle(tester);
+    expect(find.byType(SettingsTab).hitTestable(), findsOneWidget);
+
+    // Switched on from Settings: its tab is gone, so Home shows meanwhile.
+    settings.setShowRadioTab(true);
+    await settle(tester);
+    await settle(tester);
+    expect(destination('Settings'), findsNothing);
+    expect(destination('Radio'), findsOneWidget);
+    expect(find.byType(HomeTab).hitTestable(), findsOneWidget);
+    expect(find.byType(HomeProfileButton), findsOneWidget);
+    // Settings now opens as a page, once.
+    ShellNavigationService.requestTab(ShellTab.settings);
+    await settle(tester);
+    ShellNavigationService.requestTab(ShellTab.settings);
+    await settle(tester);
+    expect(find.byType(SettingsTab).hitTestable(), findsOneWidget);
+    expect(find.byType(HomeTab).hitTestable(), findsNothing);
+    Navigator.of(tester.element(find.byType(SettingsTab))).pop();
+    await settle(tester);
+
+    // Switched off again without leaving Home: back on the Settings tab.
+    settings.setShowRadioTab(false);
+    await settle(tester);
+    await settle(tester);
+    expect(destination('Radio'), findsNothing);
+    expect(find.byType(SettingsTab).hitTestable(), findsOneWidget);
+    expect(find.byType(HomeProfileButton), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a tab opened on purpose stays when Radio goes away', (
+    tester,
+  ) async {
+    await pumpShell(tester, desktop: false, mornye: false);
+    final settings = ProviderScope.containerOf(
+      tester.element(find.byType(MainShell)),
+    ).read(settingsProvider.notifier);
+    settings.setShowRadioTab(true);
+    await settle(tester);
+    ShellNavigationService.requestTab(ShellTab.search);
+    await settle(tester);
+    final search = ShellNavigationService.activeTabNavigator();
+    expect(search, isNotNull);
+
+    settings.setShowRadioTab(false);
+    await settle(tester);
+    await settle(tester);
+    expect(ShellNavigationService.activeTabNavigator(), same(search));
+    expect(find.byType(SettingsTab).hitTestable(), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   /// The widget [type]'s state built last; a new instance means its state
   /// built again.
@@ -639,8 +900,7 @@ class _ProbePage extends StatelessWidget {
 
 class _Settings extends SettingsNotifier {
   @override
-  AppSettings build() =>
-      const AppSettings(searchProvider: 'example', hasSearchedBefore: true);
+  AppSettings build() => ref.read(initialSettingsProvider);
 }
 
 class _Extensions extends ExtensionNotifier {

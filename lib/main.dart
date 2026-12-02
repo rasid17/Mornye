@@ -21,6 +21,7 @@ import 'package:mornye/models/theme_settings.dart';
 import 'package:mornye/providers/download_queue_provider.dart';
 import 'package:mornye/providers/extension_provider.dart';
 import 'package:mornye/providers/local_library_provider.dart';
+import 'package:mornye/providers/media_kinds_wiring.dart';
 import 'package:mornye/providers/music_player_provider.dart';
 import 'package:mornye/providers/runtime_profile_provider.dart';
 import 'package:mornye/providers/settings_provider.dart';
@@ -54,11 +55,14 @@ import 'package:mornye/utils/desktop_platform.dart';
 import 'package:mornye/utils/android_tv.dart';
 import 'package:mornye/utils/local_library_scan_prefs.dart';
 import 'package:mornye/utils/logger.dart';
+import 'package:mornye/utils/raster_snapshots.dart';
 import 'package:mornye/utils/view_display.dart';
 import 'package:mornye/widgets/desktop/desktop_commands.dart'
     show restoreDesktopSidebar;
 import 'package:mornye/widgets/desktop/desktop_inspector.dart'
     show bindDesktopFullScreenLyrics;
+import 'package:mornye/widgets/desktop/desktop_table_columns.dart'
+    show restoreDesktopSongsColumns;
 import 'package:mornye/widgets/desktop/desktop_wheel_smoother.dart';
 import 'package:mornye/widgets/desktop/desktop_window.dart'
     show listenDesktopWindowFullScreen;
@@ -116,6 +120,7 @@ void main() {
           unawaited(_startBackgroundPlayback());
         }
         await waitForActivityAttachment(binding);
+        unawaited(RasterSnapshots.start());
         // Overlap the install marker IPC with preferences and orientation.
         installMarker = PlatformBridge.ensureInstallMarker()
             .then<(InstallationState?, Object?)>(
@@ -223,7 +228,11 @@ void main() {
         safValidation = _startSafTreeValidation(bootstrapSettings);
       }
       musicPlayerRuntime.configure(bootstrapSettings);
-      if (isDesktopPlatform) restoreDesktopSidebar(prefs);
+      installMediaKindPlayback();
+      if (isDesktopPlatform) {
+        restoreDesktopSidebar(prefs);
+        restoreDesktopSongsColumns(prefs);
+      }
       final bootstrapTheme = loadBootstrapThemeSettings(prefs);
       final initialSafValidation = safValidation == null
           ? null
@@ -432,6 +441,7 @@ Future<void> _startBackgroundPlayback() async {
         covers: dependencies.coverStore,
       ),
     );
+    installMediaKindPlayback();
     await runtime.restoreSession();
     await runtime.initialize();
   } catch (error, stack) {
@@ -640,6 +650,7 @@ class _EagerInitializationState extends ConsumerState<EagerInitialization>
   DesktopLibraryWatcher? _desktopLibraryWatcher;
   ProviderSubscription<bool>? _desktopLibraryWatchSub;
   ProviderSubscription<List<LocalLibrarySource>>? _desktopLibrarySourcesSub;
+  ProviderSubscription<Object?>? _stationMovesSub;
 
   @override
   void initState() {
@@ -669,6 +680,8 @@ class _EagerInitializationState extends ConsumerState<EagerInitialization>
       _initializeAppServices();
       _initializeExtensions();
       _initializeDeferredProviders();
+      installAppPodcastChapters(ref);
+      _stationMovesSub = watchStationMoves(ref);
     });
   }
 
@@ -683,13 +696,17 @@ class _EagerInitializationState extends ConsumerState<EagerInitialization>
     _extensionAuthCallbackSubscription?.cancel();
     unawaited(_desktopDeepLinks?.dispose());
     _desktopLibraryWatchSub?.close();
+    _stationMovesSub?.close();
     _stopDesktopLibraryWatcher();
     NotificationService().verificationNotifications.setHandler(null);
     super.dispose();
   }
 
   @override
-  void didChangeMetrics() => _logRefreshRate();
+  void didChangeMetrics() {
+    _logRefreshRate();
+    refreshAppOrientationForDisplay();
+  }
 
   double? _loggedRefreshRate;
 

@@ -95,6 +95,7 @@ import 'package:mornye/screens/library_tracks_folder_screen.dart';
 import 'package:mornye/screens/library_mix_screen.dart';
 import 'package:mornye/screens/local_album_screen.dart';
 import 'package:mornye/screens/mornye_library_screen.dart';
+import 'package:mornye/screens/settings/library_settings_page.dart';
 import 'package:mornye/controllers/clickable_metadata.dart';
 import 'package:mornye/controllers/completion_bridge_tracker.dart';
 import 'package:mornye/controllers/embedded_cover_versions.dart';
@@ -113,9 +114,11 @@ import 'package:mornye/widgets/song_row_tap.dart';
 import 'package:mornye/widgets/track_collection_quick_actions.dart';
 import 'package:mornye/widgets/two_finger_pinch_listener.dart';
 import 'package:mornye/utils/desktop_platform.dart';
+import 'package:mornye/widgets/desktop/compact_menu.dart' show CompactMenuPress;
 import 'package:mornye/widgets/desktop/context_menu.dart';
 import 'package:mornye/widgets/home_pin_action.dart';
 import 'package:mornye/widgets/desktop/desktop_selection.dart';
+import 'package:mornye/widgets/desktop/desktop_table_columns.dart';
 import 'package:mornye/widgets/desktop/hover_play_button.dart';
 import 'package:mornye/widgets/desktop/library_track_menu.dart';
 import 'package:mornye/widgets/desktop/track_table.dart';
@@ -251,6 +254,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
       };
 
   bool _isPageControllerInitialized = false;
+  bool _pagerReplacedBySearch = false;
   bool _wasTabVisible = false;
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
@@ -262,6 +266,9 @@ class _QueueTabState extends ConsumerState<QueueTab> {
   /// offers a Search action that brings it back.
   final ValueNotifier<bool> _searchFieldHidden = ValueNotifier(false);
   bool _searchFieldCheckScheduled = false;
+
+  /// Counts page refreshes, so a newer one or a reset drops an older read.
+  int _pageRefresh = 0;
   String _searchQuery = '';
   Timer? _searchDebounce;
   final CompletionBridgeTracker _completionBridgeTracker =
@@ -404,6 +411,19 @@ class _QueueTabState extends ConsumerState<QueueTab> {
     }
     _restingPage = initialPage;
     _filterPageController = PageController(initialPage: initialPage);
+  }
+
+  /// Search results replace the pager, and a rebuilt pager opens on the page
+  /// its controller started with: give it one that starts on the tab's page.
+  void _reopenPagerAfterSearch(bool searching, String filterMode) {
+    if (searching == _pagerReplacedBySearch) return;
+    _pagerReplacedBySearch = searching;
+    if (searching || widget.librarySection != null) return;
+    final page = _pageIndexFor(filterMode).clamp(0, _filterModes.length - 1);
+    final previous = _filterPageController;
+    _filterPageController = PageController(initialPage: page);
+    _restingPage = page;
+    previous?.dispose();
   }
 
   /// When the shell switches back to this tab and a fixed default view is
@@ -559,7 +579,152 @@ class _QueueTabState extends ConsumerState<QueueTab> {
     },
   );
 
-  void _resetLibraryPaging() => _pager.resetPaging();
+  /// Mornye on a computer lists Songs in a desktop music library app's
+  /// striped table, with the page's tools in the toolbar.
+  bool _songsTableLayout(BuildContext context, String filterMode) =>
+      context.isMornye &&
+      isDesktopPlatform &&
+      widget.librarySection != null &&
+      (filterMode == 'all' || filterMode == 'singles');
+
+  /// The Songs table's toolbar: More with Shuffle and Create playlist, then
+  /// Filters and the library search field.
+  List<Widget> _buildSongsTableToolbar(
+    BuildContext context, {
+    required List<UnifiedLibraryItem> songs,
+    required int totalTrackCount,
+    required bool showSearchField,
+  }) {
+    final l10n = context.l10n;
+    final filterCount = _activeFilterCount;
+    // As on the other Songs layouts: another app takes one song at a time.
+    final shuffle =
+        widget.librarySection == 'all' && ref.watch(playerUiEnabledProvider);
+    return [
+      Builder(
+        builder: (buttonContext) => CompactMenuPress(
+          builder: (_, onPressed) => IconButton(
+            tooltip: MaterialLocalizations.of(context).moreButtonTooltip,
+            icon: const AppIcon.adaptive(Icons.more_horiz),
+            onPressed: onPressed,
+          ),
+          onOpen: () => showContextMenu(
+            buttonContext,
+            position: contextMenuPositionBelow(buttonContext) ?? Offset.zero,
+            groups: [
+              [
+                if (shuffle)
+                  ContextMenuAction(
+                    icon: Icons.shuffle,
+                    label: l10n.actionShuffle,
+                    onSelected: songs.isEmpty || _isSelectionMode
+                        ? null
+                        : () => _shuffleLibrarySongs(
+                            songs,
+                            complete: songs.length >= totalTrackCount,
+                          ),
+                  ),
+                ContextMenuAction(
+                  icon: Icons.add,
+                  label: l10n.collectionCreatePlaylist,
+                  onSelected: () => _showCreatePlaylistDialog(context),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      IconButton(
+        tooltip: l10n.libraryFilterTitle,
+        icon: Badge(
+          isLabelVisible: filterCount > 0,
+          label: Text('$filterCount'),
+          child: const AppIcon.adaptive(Icons.filter_list),
+        ),
+        onPressed: () => _showFilterSheet(context),
+      ),
+      // Ready to type in, as on Albums, but it never takes focus by itself.
+      if (showSearchField)
+        SizedBox(
+          width: 220,
+          child: AppSearchField(
+            key: const ValueKey('songs-toolbar-search'),
+            controller: _searchController,
+            focusNode: _searchFocusNode,
+            compact: true,
+            // Named after the page, as the reference's toolbar fields.
+            hintText: l10n.libraryFindIn(l10n.searchSongs),
+            clearTooltip: l10n.dialogClear,
+            samplesBackdrop: false,
+            onChanged: _onSearchChanged,
+            onClear: () {
+              _clearSearch();
+              FocusScope.of(context).unfocus();
+            },
+          ),
+        ),
+    ];
+  }
+
+  void _resetLibraryPaging() {
+    _pageRefresh++;
+    _pager.resetPaging();
+  }
+
+  _QueueLibraryPageRequest _pageRequestAt(
+    String filterMode,
+    int offset, {
+    required bool localLibraryEnabled,
+    QueueLibraryDbCursor? cursor,
+  }) => _QueueLibraryPageRequest(
+    filterMode: filterMode,
+    limit: _libraryPageSize,
+    offset: offset,
+    searchQuery: _searchQuery,
+    filterSource: _filterSource,
+    filterQuality: _filterQuality,
+    filterFormat: _filterFormat,
+    filterMetadata: _filterMetadata,
+    sortMode: _sortMode,
+    localLibraryEnabled: localLibraryEnabled,
+    cursor: cursor,
+  );
+
+  /// Reads every page of a list loaded past its first page again after the
+  /// Library changed, so the list keeps its rows and its place.
+  Future<void> _refreshLoadedPages() async {
+    final refresh = ++_pageRefresh;
+    final localLibraryEnabled = ref.read(settingsProvider).localLibraryEnabled;
+    try {
+      for (final loaded in _pager.pagedOffsets.entries) {
+        final pages = <(_QueueLibraryPageRequest, _QueueLibraryPageData)>[];
+        QueueLibraryDbCursor? cursor;
+        for (
+          var offset = 0;
+          offset <= loaded.value;
+          offset += _libraryPageSize
+        ) {
+          final request = _pageRequestAt(
+            loaded.key,
+            offset,
+            localLibraryEnabled: localLibraryEnabled,
+            cursor: cursor,
+          );
+          final page = await _readQueueLibraryPage(request);
+          if (!mounted || refresh != _pageRefresh) return;
+          pages.add((request, page));
+          if (page.isEmpty) break;
+          cursor = page.nextCursor;
+        }
+        _pager.replaceLoadedPages(loaded.key, pages);
+      }
+    } catch (_) {
+      // The first page reloads by itself; the list starts over from it.
+      if (!mounted || refresh != _pageRefresh) return;
+      _pager.resetOffsets();
+    }
+    if (mounted) setState(() {});
+  }
 
   void _scheduleBlankLibraryRepair({
     required bool hasQueueItems,
@@ -600,6 +765,9 @@ class _QueueTabState extends ConsumerState<QueueTab> {
 
   void _onFilterPageChanged(int index) {
     if (widget.librarySection != null) return;
+    // Selected songs and playlists belong to the page they were picked on.
+    if (_isSelectionMode) _exitSelectionMode();
+    if (_isPlaylistSelectionMode) _exitPlaylistSelectionMode();
     HapticFeedback.selectionClick();
     ref
         .read(settingsProvider.notifier)
@@ -610,6 +778,8 @@ class _QueueTabState extends ConsumerState<QueueTab> {
     if (index >= 0 && index < _filterModes.length) {
       final filterMode = _modeForPage(index);
       if (ref.read(settingsProvider).historyFilterMode != filterMode) {
+        if (_isSelectionMode) _exitSelectionMode();
+        if (_isPlaylistSelectionMode) _exitPlaylistSelectionMode();
         ref.read(settingsProvider.notifier).setHistoryFilterMode(filterMode);
       }
     }
@@ -626,6 +796,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
 
   void _setAlbumsShowSingles(bool singles) {
     if (_albumsShowSingles == singles) return;
+    if (_isSelectionMode) _exitSelectionMode();
     HapticFeedback.selectionClick();
     setState(() => _albumsShowSingles = singles);
     ref
@@ -706,6 +877,12 @@ class _QueueTabState extends ConsumerState<QueueTab> {
   }
 
   void _resetFilters() {
+    _clearFilters();
+    ref.read(settingsProvider.notifier).setHistorySortMode('latest');
+  }
+
+  /// Clears the filters and keeps the chosen sort.
+  void _clearFilters() {
     setState(() {
       _filterSource = null;
       _filterQuality = null;
@@ -713,13 +890,19 @@ class _QueueTabState extends ConsumerState<QueueTab> {
       _filterMetadata = null;
       _resetLibraryPaging();
     });
-    ref.read(settingsProvider.notifier).setHistorySortMode('latest');
   }
 
   @override
   Widget build(BuildContext context) {
     if (context.isMornye && widget.librarySection == null) {
+      // Like search results, Mornye's root replaces the Material pager.
+      if (_isPageControllerInitialized) _pagerReplacedBySearch = true;
       return MornyeLibraryScreen(
+        // The desktop sidebar lists the sections, so its root is Recently
+        // Added, as in the reference app.
+        page: isDesktopPlatform
+            ? MornyeLibraryPage.recent
+            : MornyeLibraryPage.overview,
         onOpenSection: (section) => pushPage<void>(
           context,
           (_) => Scaffold(body: QueueTab(librarySection: section)),
@@ -753,8 +936,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
         // The family provider already reruns for the new revision. Retain its
         // last successful page while SQLite is loading so metadata backfills
         // and download completions cannot flash the Library as empty.
-        _pager.resetOffsets();
-        if (mounted) setState(() {});
+        unawaited(_refreshLoadedPages());
       },
     );
     if (localLibraryEnabled) {
@@ -763,8 +945,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
         (previous, next) {
           if (previous == null || previous == next) return;
           // Keep stale rows visible until the refreshed query replaces them.
-          _pager.resetOffsets();
-          if (mounted) setState(() {});
+          unawaited(_refreshLoadedPages());
         },
       );
     }
@@ -874,6 +1055,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
         !isAlbumCompletenessFilter(_filterMetadata) &&
         !_isSelectionMode &&
         !_isPlaylistSelectionMode;
+    _reopenPagerAfterSearch(searchingLibrary, historyFilterMode);
     final countsValue = searchingLibrary
         ? const AsyncData(
             QueueLibraryCounts(
@@ -909,16 +1091,9 @@ class _QueueTabState extends ConsumerState<QueueTab> {
 
     _QueueLibraryPageRequest pageRequest(String filterMode) {
       final offset = _pager.pageOffsetFor(filterMode);
-      final baseRequest = _QueueLibraryPageRequest(
-        filterMode: filterMode,
-        limit: _libraryPageSize,
-        offset: offset,
-        searchQuery: _searchQuery,
-        filterSource: _filterSource,
-        filterQuality: _filterQuality,
-        filterFormat: _filterFormat,
-        filterMetadata: _filterMetadata,
-        sortMode: _sortMode,
+      final baseRequest = _pageRequestAt(
+        filterMode,
+        offset,
         localLibraryEnabled: localLibraryEnabled,
       );
       if (offset == 0) return baseRequest;
@@ -926,17 +1101,10 @@ class _QueueTabState extends ConsumerState<QueueTab> {
         baseRequest,
         offset - _libraryPageSize,
       );
-      return _QueueLibraryPageRequest(
-        filterMode: baseRequest.filterMode,
-        limit: baseRequest.limit,
-        offset: baseRequest.offset,
-        searchQuery: baseRequest.searchQuery,
-        filterSource: baseRequest.filterSource,
-        filterQuality: baseRequest.filterQuality,
-        filterFormat: baseRequest.filterFormat,
-        filterMetadata: baseRequest.filterMetadata,
-        sortMode: baseRequest.sortMode,
-        localLibraryEnabled: baseRequest.localLibraryEnabled,
+      return _pageRequestAt(
+        filterMode,
+        offset,
+        localLibraryEnabled: localLibraryEnabled,
         cursor: previousPage?.nextCursor,
       );
     }
@@ -1044,6 +1212,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
         hasCollections ||
         hasActiveSearch;
     final showSearchField = shouldShowLibraryControls || hasQueueItems;
+    final songsTable = _songsTableLayout(context, historyFilterMode);
     final listInset = wideListInset(context);
     if (!searchingLibrary) {
       _scheduleBlankLibraryRepair(
@@ -1107,6 +1276,18 @@ class _QueueTabState extends ConsumerState<QueueTab> {
                       const OpenAudioButton(),
                     ],
                   )
+                else if (songsTable)
+                  AppSliverHeader.page(
+                    title: context.l10n.searchSongs,
+                    actions: _buildSongsTableToolbar(
+                      context,
+                      songs: selectionItems,
+                      totalTrackCount: getFilterData(
+                        historyFilterMode,
+                      ).totalTrackCount,
+                      showSearchField: showSearchField,
+                    ),
+                  )
                 else
                   AppSliverHeader.page(
                     title: widget.librarySection == 'playlists'
@@ -1115,7 +1296,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
                     actions: [if (showSearchField) _buildSearchAction()],
                   ),
 
-                if (showSearchField)
+                if (showSearchField && !songsTable)
                   SliverToBoxAdapter(
                     key: _searchFieldKey,
                     child: Padding(
@@ -1320,6 +1501,17 @@ class _QueueTabState extends ConsumerState<QueueTab> {
         final isPaused = ref.watch(
           downloadQueueProvider.select((state) => state.isPaused),
         );
+        final activeCount = ref.watch(
+          downloadQueueProvider.select((state) => state.queuedCount),
+        );
+        // Says what the unfinished items are doing, not always Downloading.
+        final title = activeCount == 0
+            ? failedCount == queueCount
+                  ? context.l10n.queueFailedCount(queueCount)
+                  : context.l10n.queueStoppedCount(queueCount)
+            : isPaused
+            ? context.l10n.queuePausedCount(queueCount)
+            : context.l10n.queueDownloadingCount(queueCount);
         // The header opens on the default spatial spring and fades on the
         // effects spring, both on one switcher clock; it leaves in the
         // fade's shorter time. Reduced motion switches at once.
@@ -1375,7 +1567,7 @@ class _QueueTabState extends ConsumerState<QueueTab> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              context.l10n.queueDownloadingCount(queueCount),
+                              title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: Theme.of(context).textTheme.labelLarge

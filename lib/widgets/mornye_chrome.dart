@@ -11,6 +11,7 @@ import 'package:mornye/widgets/mornye_selection_pill.dart';
 import 'package:mornye/widgets/mornye_liquid_backdrop.dart';
 import 'package:mornye/widgets/mornye_squircle_border.dart';
 import 'package:mornye/widgets/animation_utils.dart';
+import 'package:mornye/widgets/settings_form.dart';
 
 class MornyeSegmentedControl extends ConsumerWidget {
   const MornyeSegmentedControl({
@@ -34,6 +35,13 @@ class MornyeSegmentedControl extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (MornyeSettingsForm.of(context)) {
+      return SettingsFormSegments(
+        labels: labels,
+        selectedIndex: selectedIndex,
+        onChanged: onChanged,
+      );
+    }
     final theme = Theme.of(context);
     final scaler = MediaQuery.textScalerOf(context);
     // At least 56 so each segment keeps a 48 dp target inside the pill inset.
@@ -98,6 +106,7 @@ class MornyeGlassPanel extends ConsumerWidget {
     this.tintColor,
     this.blurEnabled = true,
     this.samplesBackdrop = true,
+    this.refracts = true,
     this.highlightBorder = false,
     this.smoothCorners = false,
     this.highlightIntensity = 1,
@@ -114,6 +123,7 @@ class MornyeGlassPanel extends ConsumerWidget {
     this.tintColor,
     this.blurEnabled = true,
     this.samplesBackdrop = true,
+    this.refracts = true,
     this.highlightBorder = false,
     this.smoothCorners = false,
     this.highlightIntensity = 1,
@@ -131,6 +141,9 @@ class MornyeGlassPanel extends ConsumerWidget {
 
   /// See [MornyeGlass.samplesBackdrop].
   final bool samplesBackdrop;
+
+  /// See [MornyeGlass.refracts].
+  final bool refracts;
   final bool highlightBorder;
   final bool smoothCorners;
   final double highlightIntensity;
@@ -139,6 +152,7 @@ class MornyeGlassPanel extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return MornyeGlass.navigation(
+      refracts: refracts,
       radius: radius,
       firstInGroup: firstInGroup,
       lastInGroup: lastInGroup,
@@ -171,6 +185,7 @@ class MornyeGlass extends ConsumerWidget {
     this.tintOpacity,
     this.tintColor,
     this.samplesBackdrop = true,
+    this.refracts = true,
     this.highlightBorder = false,
     this.refractionDepth = 0.30,
     this.smoothCorners = false,
@@ -190,8 +205,12 @@ class MornyeGlass extends ConsumerWidget {
   // clarity setting falls below its default.
   static const _tintedLensBlur = 6.0;
 
-  // How much of the material's frost the clearest setting drops.
-  static const _thinnedShare = 0.5;
+  // The clearest setting drops the material's frost. This plain blur stands
+  // in for it, so text passing under a bar does not print through its labels.
+  static const _clearLensBlur = 3.0;
+
+  // How much of the material's own color the clearest setting keeps.
+  static const _clearVeil = 0.6;
 
   // A colored tint is a meaning, such as a state, and stays at every clarity.
   // A neutral one is only density, which the material sets by itself.
@@ -229,6 +248,10 @@ class MornyeGlass extends ConsumerWidget {
 
   /// Plain-page surfaces keep their tint without filtering a uniform backdrop.
   final bool samplesBackdrop;
+
+  /// False for a surface as large as a sheet, which blurs its backdrop
+  /// instead: the lens costs by the pixel on every frame.
+  final bool refracts;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -304,6 +327,7 @@ class MornyeGlass extends ConsumerWidget {
         !insideGlass &&
         clarity > blurThreshold;
     final useLens =
+        refracts &&
         sampleBackdrop &&
         firstInGroup &&
         lastInGroup &&
@@ -325,7 +349,7 @@ class MornyeGlass extends ConsumerWidget {
     final tinted = ((rest - clarity) / (rest - 0.2)).clamp(0.0, 1.0);
     final thinned = ((clarity - rest) / (1 - rest)).clamp(0.0, 1.0);
     final ownMaterial = useLens && !strongTint && !_isColored(tintColor);
-    final density = ownMaterial ? 1 - _thinnedShare * thinned : 1.0;
+    final cleared = ownMaterial ? thinned : 0.0;
     final fill = Color.lerp(
       scheme.surfaceContainerHigh,
       ownMaterial ? Color.lerp(material.glassColor, tint, tinted) : tint,
@@ -368,8 +392,11 @@ class MornyeGlass extends ConsumerWidget {
         ? MornyeLiquidBackdrop(
             borderRadius: shape,
             tint: ownMaterial && tinted == 0 && reveal == 1 ? null : fill,
-            blurSigma: lerpDouble(material.blur, _tintedLensBlur, tinted),
-            density: density,
+            blurSigma: tinted > 0
+                ? lerpDouble(material.blur, _tintedLensBlur, tinted)
+                : lerpDouble(material.blur, _clearLensBlur, cleared),
+            density: 1 - cleared,
+            veil: lerpDouble(1, _clearVeil, cleared)!,
             refractionDepth: refractionDepth * reveal,
             smoothCorners: squircle,
             highlightIntensity: highlightIntensity * reveal,
@@ -671,6 +698,10 @@ class MornyeTabBar extends ConsumerWidget {
       child: MornyeSelectionPill(
         contrastBlocked: contrastBlocked,
         selectionColor: scheme.primary,
+        // A dark well keeps the accent glyph readable on dark glass.
+        restingFill: scheme.brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.42)
+            : null,
         maskItemForeground: false,
         liquidInteraction:
             floating && MornyeTheme.glassClarityOf(context) > 0.2,
